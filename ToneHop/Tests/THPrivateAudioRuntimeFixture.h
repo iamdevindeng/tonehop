@@ -33,8 +33,10 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic, copy, nullable) void (^onRead)(NSString *kind, NSString *key);
 @property(nonatomic, copy, nullable) void (^onPump)(void);
 @property(nonatomic, readonly) NSTimeInterval time;
-@property(nonatomic, readonly) NSUInteger sessionGeneration;
+@property(nonatomic, readonly) NSUInteger sessionGeneration, leafGeneration;
 @property(nonatomic) SInt32 staleSessionStatus;
+@property(nonatomic, copy, nullable) SInt32 (^onAddLeaf)(CFTypeRef leaf);
+@property(nonatomic, copy, nullable) void (^onRemoveLeaf)(CFTypeRef leaf);
 @property(nonatomic, copy, nullable) void (^onCopyContext)(void);
 @property(nonatomic, copy, nullable) void (^onCopyManager)(void);
 /// Inject a Copy that fills an owned out value before throwing. Optional suffix
@@ -45,6 +47,7 @@ NS_ASSUME_NONNULL_BEGIN
 @property(nonatomic) NSUInteger trackedBufferedCopies, trackedBufferedReleases;
 @property(nonatomic, copy, nullable) void (^onSetMode)(void);
 - (void)rotateSystemSession;
+- (void)rotateDiscoveredEndpoints;
 - (void)advanceTime:(NSTimeInterval)seconds;
 @property(nonatomic, readonly) BOOL addCallbackPending, removeCallbackPending;
 - (instancetype)initFixture;

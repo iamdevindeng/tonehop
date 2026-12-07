@@ -61,9 +61,10 @@ private struct OutputDevicesContent: View, Animatable {
                                     device: device,
                                     isCurrent: store.currentDeviceID == device.id,
                                     isSwitching: store.isSwitching || store.isPreparingToQuit,
-                                    select: { store.select(device) },
+                                    store: store,
                                     interactions: interactions
                                 )
+                                .equatable()
                                 Divider().padding(.horizontal, 10)
                                     .opacity(device.id != store.devices.last?.id || !confirmingBindings.isEmpty ? 1 : 0)
                             }

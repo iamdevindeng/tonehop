@@ -21,16 +21,16 @@ struct NativeVolumeSlider: NSViewRepresentable {
 
     func updateNSView(_ slider: VolumeSliderControl, context: Context) { configure(slider) }
 
-    private func configure(_ slider: VolumeSliderControl) {
+    func configure(_ slider: VolumeSliderControl) {
         slider.onValueChange = onValueChange
         slider.onEditingChanged = onEditingChanged
-        slider.isEnabled = isEnabled
-        if !slider.isDragging { slider.doubleValue = value }
-        slider.setAccessibilityLabel(label)
-        slider.setAccessibilityValueDescription(valueDescription)
-        slider.setAccessibilityHelp(hint)
-        slider.toolTip = hint
-        slider.needsDisplay = true
+        if slider.isEnabled != isEnabled {
+            slider.isEnabled = isEnabled
+        }
+        if !slider.isDragging, slider.doubleValue != value {
+            slider.doubleValue = value
+        }
+        slider.updateAccessibilityIfNeeded(label: label, valueDescription: valueDescription, hint: hint)
     }
 
     static func dismantleNSView(_ slider: VolumeSliderControl, coordinator: ()) {
@@ -46,6 +46,27 @@ final class VolumeSliderControl: NSSlider {
     private(set) var isDragging = false
     private var isHovered = false
     private var hoverArea: NSTrackingArea?
+    private var lastAccessibility: (label: String, valueDescription: String, hint: String)?
+    #if DEBUG
+    private(set) var redrawRequestCount = 0
+
+    override func setNeedsDisplay(_ invalidRect: NSRect) {
+        if !invalidRect.isEmpty { redrawRequestCount += 1 }
+        super.setNeedsDisplay(invalidRect)
+    }
+    #endif
+
+    func updateAccessibilityIfNeeded(label: String, valueDescription: String, hint: String) {
+        if let last = lastAccessibility,
+           last.label == label, last.valueDescription == valueDescription, last.hint == hint {
+            return
+        }
+        lastAccessibility = (label, valueDescription, hint)
+        setAccessibilityLabel(label)
+        setAccessibilityValueDescription(valueDescription)
+        setAccessibilityHelp(hint)
+        toolTip = hint
+    }
 
     var showsKnob: Bool {
         isEnabled && (isHovered || isDragging || window?.firstResponder === self)
@@ -160,6 +181,14 @@ final class VolumeSliderControl: NSSlider {
 
 @MainActor
 private final class VolumeSliderCell: NSSliderCell {
+    private let knobShadow: NSShadow = {
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
+        shadow.shadowBlurRadius = 2
+        shadow.shadowOffset = NSSize(width: 0, height: -1)
+        return shadow
+    }()
+
     override func drawBar(inside rect: NSRect, flipped: Bool) {
         let track = NSRect(x: rect.minX, y: rect.midY - 2, width: rect.width, height: 4)
         let path = NSBezierPath(roundedRect: track, xRadius: 2, yRadius: 2)
@@ -184,11 +213,7 @@ private final class VolumeSliderCell: NSSliderCell {
         let circle = NSBezierPath(ovalIn: NSRect(x: knobRect.midX - 7, y: knobRect.midY - 7,
                                                width: 14, height: 14))
         NSGraphicsContext.saveGraphicsState()
-        let shadow = NSShadow()
-        shadow.shadowColor = NSColor.black.withAlphaComponent(0.22)
-        shadow.shadowBlurRadius = 2
-        shadow.shadowOffset = NSSize(width: 0, height: -1)
-        shadow.set()
+        knobShadow.set()
         NSColor.white.setFill()
         circle.fill()
         NSGraphicsContext.restoreGraphicsState()

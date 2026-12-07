@@ -45,11 +45,13 @@ final class AudioStoreTests: XCTestCase {
         let local = device(uid: "local")
         let hardware = FakeAudioHardware(devices: [local], current: local.id, behavior: .leaveOutputUnchanged)
         let worker = SelectionPresentationWorker(route: receiver(selected: false))
-        let routes = PrivateRouteService(worker: worker, shutdownSignal: AudioShutdownSignal())
+        let routes = PrivateRouteService(worker: worker, shutdownSignal: AudioShutdownSignal(),
+                                         selectionReadbackTimeout: .milliseconds(120),
+                                         selectionReadbackInterval: .milliseconds(20))
         _ = await routes.freshSnapshot()
-        // Exercise the service's real 12-second deadline, before the Store's
-        // independent timeout, without changing production timing for a test.
-        let store = AudioStore(hardware: hardware, routes: routes, timeout: .seconds(30))
+        // Exercise the service's readback deadline before the Store's
+        // independent timeout, without changing production defaults.
+        let store = AudioStore(hardware: hardware, routes: routes, timeout: .seconds(5))
         defer { store.stop() }
         store.refresh()
         await waitForState("initial private route") { store.devices.count == 2 }

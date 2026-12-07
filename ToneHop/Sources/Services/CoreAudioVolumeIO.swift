@@ -38,13 +38,7 @@ struct SystemCoreAudioVolumeIO: CoreAudioVolumeIO {
     func outputDevice(uid: String) throws -> AudioObjectID {
         guard !uid.isEmpty else { throw AudioVolumeIssue.identityUnconfirmed }
         var address = property(kAudioHardwarePropertyDevices, scope: kAudioObjectPropertyScopeGlobal)
-        let bytes = try data(object: AudioObjectID(kAudioObjectSystemObject), address: &address)
-        guard bytes.count % MemoryLayout<AudioObjectID>.stride == 0 else { throw AudioVolumeIssue.invalidReadback }
-        let devices = bytes.withUnsafeBytes { raw in
-            stride(from: 0, to: raw.count, by: MemoryLayout<AudioObjectID>.stride).map {
-                raw.loadUnaligned(fromByteOffset: $0, as: AudioObjectID.self)
-            }
-        }
+        let devices = try deviceIDs(object: AudioObjectID(kAudioObjectSystemObject), address: &address)
         var matches: [AudioObjectID] = []
         for object in devices {
             var uidAddress = property(kAudioDevicePropertyDeviceUID, scope: kAudioObjectPropertyScopeGlobal)
@@ -109,19 +103,32 @@ struct SystemCoreAudioVolumeIO: CoreAudioVolumeIO {
 
     func outputElements(_ object: AudioObjectID) throws -> [UInt32] {
         var address = property(kAudioDevicePropertyStreamConfiguration)
-        let bytes = try data(object: object, address: &address)
         let offset = MemoryLayout<AudioBufferList>.offset(of: \.mBuffers)!
-        guard bytes.count >= offset else { throw AudioVolumeIssue.invalidReadback }
-        let pointer = UnsafeMutableRawPointer.allocate(byteCount: max(bytes.count, MemoryLayout<AudioBufferList>.size), alignment: MemoryLayout<AudioBufferList>.alignment)
-        defer { pointer.deallocate() }
-        bytes.withUnsafeBytes { raw in
-            if let base = raw.baseAddress { pointer.copyMemory(from: base, byteCount: bytes.count) }
+        for attempt in 0..<3 {
+            var size: UInt32 = 0
+            let sizing = AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size)
+            guard sizing == noErr else { throw AudioVolumeIssue.readFailed(sizing) }
+            guard Int(size) >= offset else { throw AudioVolumeIssue.invalidReadback }
+            let capacity = size
+            let pointer = UnsafeMutableRawPointer.allocate(
+                byteCount: max(Int(size), MemoryLayout<AudioBufferList>.size),
+                alignment: MemoryLayout<AudioBufferList>.alignment
+            )
+            defer { pointer.deallocate() }
+            let status = AudioObjectGetPropertyData(object, &address, 0, nil, &size, pointer)
+            if status == noErr {
+                guard size <= capacity, Int(size) >= offset else { throw AudioVolumeIssue.invalidReadback }
+                let buffers = pointer.assumingMemoryBound(to: AudioBufferList.self)
+                guard offset + Int(buffers.pointee.mNumberBuffers) * MemoryLayout<AudioBuffer>.stride <= Int(size) else {
+                    throw AudioVolumeIssue.invalidReadback
+                }
+                let count = UnsafeMutableAudioBufferListPointer(buffers).reduce(UInt64(0)) { $0 + UInt64($1.mNumberChannels) }
+                guard count <= 4096 else { throw AudioVolumeIssue.invalidReadback }
+                return count == 0 ? [] : Array(1...UInt32(count))
+            }
+            if attempt == 2 || status != kAudioHardwareBadPropertySizeError { throw AudioVolumeIssue.readFailed(status) }
         }
-        let buffers = pointer.assumingMemoryBound(to: AudioBufferList.self)
-        guard offset + Int(buffers.pointee.mNumberBuffers) * MemoryLayout<AudioBuffer>.stride <= bytes.count else { throw AudioVolumeIssue.invalidReadback }
-        let count = UnsafeMutableAudioBufferListPointer(buffers).reduce(UInt64(0)) { $0 + UInt64($1.mNumberChannels) }
-        guard count <= 4096 else { throw AudioVolumeIssue.invalidReadback }
-        return count == 0 ? [] : Array(1...UInt32(count))
+        throw AudioVolumeIssue.invalidReadback
     }
 
     func hasProperty(_ object: AudioObjectID, address: AudioObjectPropertyAddress) -> Bool {
@@ -193,18 +200,23 @@ struct SystemCoreAudioVolumeIO: CoreAudioVolumeIO {
         return value
     }
 
-    private func data(object: AudioObjectID, address: inout AudioObjectPropertyAddress) throws -> Data {
+    private func deviceIDs(object: AudioObjectID, address: inout AudioObjectPropertyAddress) throws -> [AudioObjectID] {
         for attempt in 0..<3 {
             var size: UInt32 = 0
             let sizing = AudioObjectGetPropertyDataSize(object, &address, 0, nil, &size)
             guard sizing == noErr else { throw AudioVolumeIssue.readFailed(sizing) }
-            if size == 0 { return Data() }
+            if size == 0 { return [] }
+            guard Int(size) % MemoryLayout<AudioObjectID>.stride == 0 else { throw AudioVolumeIssue.invalidReadback }
             let capacity = size
-            var data = Data(count: Int(size))
-            let status = data.withUnsafeMutableBytes { bytes in AudioObjectGetPropertyData(object, &address, 0, nil, &size, bytes.baseAddress!) }
+            var values = [AudioObjectID](repeating: 0, count: Int(size) / MemoryLayout<AudioObjectID>.stride)
+            let status = values.withUnsafeMutableBytes { bytes in
+                AudioObjectGetPropertyData(object, &address, 0, nil, &size, bytes.baseAddress!)
+            }
             if status == noErr {
-                guard size <= capacity else { throw AudioVolumeIssue.invalidReadback }
-                return data.prefix(Int(size))
+                guard size <= capacity, Int(size) % MemoryLayout<AudioObjectID>.stride == 0 else {
+                    throw AudioVolumeIssue.invalidReadback
+                }
+                return Array(values.prefix(Int(size) / MemoryLayout<AudioObjectID>.stride))
             }
             if attempt == 2 || status != kAudioHardwareBadPropertySizeError { throw AudioVolumeIssue.readFailed(status) }
         }

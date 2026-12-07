@@ -480,7 +480,7 @@
         NSDictionary *snapshot = [bridge snapshotWithError:NULL];
         NSDictionary *association = [snapshot[@"existingStreamAssociation"] isKindOfClass:NSDictionary.class] ? snapshot[@"existingStreamAssociation"] : nil;
         NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
-        if (version.majorVersion == 27 && version.minorVersion == 0 && version.patchVersion == 1) {
+        if (THRExistingStreamRecoverySupportedOS(version)) {
             XCTAssertEqualObjects(association[@"uid"], @"aggregate-A-123-Audio");
             XCTAssertEqualObjects(association[@"readbackStable"], @YES);
             NSDictionary *recovery = [snapshot[@"existingStreamRecovery"] isKindOfClass:NSDictionary.class] ? snapshot[@"existingStreamRecovery"] : nil;
@@ -1027,7 +1027,7 @@
         THRetainedSystemAudioBridge *bridge = [[THRetainedSystemAudioBridge alloc] initWithEndpointDiscovery:endpoints runtime:runtime];
         NSDictionary *baseline = [bridge snapshotWithError:NULL];
         NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
-        if (version.majorVersion == 27 && version.minorVersion == 0 && version.patchVersion == 1) {
+        if (THRExistingStreamRecoverySupportedOS(version)) {
             XCTAssertEqualObjects(baseline[@"existingStreamAssociation"][@"uid"], @"aggregate-A-1-Audio");
             runtime.affectedUID = @"aggregate-A-1-Audio"; runtime.replacementUID = @"unrelated-stream";
             runtime.changesSecondUIDRead = YES;
@@ -1069,6 +1069,47 @@
         XCTAssertEqualObjects([bridge snapshotWithError:NULL][@"diagnostics"][@"ownedMember"], @YES);
         XCTAssertTrue([bridge shutdownWithError:NULL]); [endpoints stop]; [gate close];
     }} completion:^{ [finished fulfill]; }];
+    [self waitForExpectations:@[finished] timeout:5];
+}
+- (void)testEventDrivenWaitWakesRunLoopImmediatelyWhenCallbackCompletesOffThread {
+    XCTestExpectation *finished = [self expectationWithDescription:@"off-thread callback wakes THRWait run loop source"];
+    [[[NSThread alloc] initWithBlock:^{ @autoreleasepool {
+        THPrivateAudioRuntimeFixture *runtime = [[THPrivateAudioRuntimeFixture alloc] initFixture];
+        [runtime setAggregate:@"aggregate-A" receiver:@"receiver-A" streams:@[@"captured-stream"]];
+        [runtime selectSystemAggregate:@"aggregate-A"];
+        THPrivateEndpointBridge *endpoints = [[THPrivateEndpointBridge alloc] initWithRuntime:runtime
+            performIfRunning:^BOOL(void (^operation)(void)) { operation(); return YES; }];
+        XCTAssertTrue([endpoints startWithError:NULL]);
+        THRetainedSystemAudioBridge *bridge = [[THRetainedSystemAudioBridge alloc] initWithEndpointDiscovery:endpoints runtime:runtime];
+        XCTAssertEqualObjects([bridge snapshotWithError:NULL][@"retained"][@"state"], @"selected");
+        [runtime selectSystemAggregate:nil];
+        [runtime setAggregate:@"aggregate-A" receiver:nil streams:@[]];
+        runtime.deferAdd = YES;
+        __block BOOL scheduledOffThread = NO;
+        __block CFRunLoopRunResult waitRunLoopResult = kCFRunLoopRunTimedOut;
+        __weak THPrivateAudioRuntimeFixture *owner = runtime;
+        runtime.onPump = ^{
+            if (!scheduledOffThread && owner.addCallbackPending) {
+                scheduledOffThread = YES;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    [owner completeAdd];
+                });
+                // If THRCompleteAndWake signals THRWait's run loop source,
+                // CFRunLoopRunInMode returns kCFRunLoopRunHandledSource immediately
+                // rather than sleeping for the full timeout.
+                waitRunLoopResult = CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2.0, true);
+            }
+        };
+        XCTAssertTrue([bridge selectIdentifier:@"receiver-A" isCancelled:^{ return NO; } isShuttingDown:^{ return NO; }
+            performIfRunning:^BOOL(void (^operation)(void)) { operation(); return YES; } error:NULL]);
+        XCTAssertTrue(scheduledOffThread);
+        XCTAssertEqual(waitRunLoopResult, kCFRunLoopRunHandledSource,
+                       @"THRCompleteAndWake must signal and wake THRWait's CFRunLoop immediately.");
+        runtime.onPump = nil;
+        XCTAssertTrue([bridge shutdownWithError:NULL]);
+        [endpoints stop];
+        [finished fulfill];
+    }}] start];
     [self waitForExpectations:@[finished] timeout:5];
 }
 @end

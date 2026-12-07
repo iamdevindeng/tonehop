@@ -30,6 +30,14 @@ final class AudioDeviceIconTests: XCTestCase {
         }
     }
 
+    func testCurrentHostModelIdentifierIsConsistentAcrossRepeatedReads() {
+        let first = CoreAudioDeviceIcon.currentHostModelIdentifier()
+        let second = CoreAudioDeviceIcon.currentHostModelIdentifier()
+        XCTAssertEqual(first, second)
+        XCTAssertNotNil(first)
+        XCTAssertFalse(first?.isEmpty ?? true)
+    }
+
     func testDriverImageURLRemainsEvidenceWithoutInventingMonochromeGraphic() {
         let url = URL(fileURLWithPath: "/Library/Audio/Plug-Ins/HAL/Fixture.driver/Contents/Resources/AppIcon.icns")
         let icon = CoreAudioDeviceIcon.resolve(modelIdentifier: "fixture-model", modelSymbol: nil,

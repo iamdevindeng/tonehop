@@ -6,6 +6,7 @@
 #import <CoreAudio/CoreAudio.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #import <os/log.h>
 #import <stdatomic.h>
 #import <unistd.h>
@@ -93,10 +94,76 @@ static NSString *THRDefaultAirPlayUID(THPrivateAudioRuntime *runtime) {
     return THRString(uid) ? uid : nil;
 }
 
-static void THRPump(THPrivateAudioRuntime *runtime) { [runtime pumpFor:0.04 sleepMicroseconds:10000]; }
+typedef struct THRWaiterNode {
+    const void *operation;
+    CFRunLoopRef runLoop;
+    CFRunLoopSourceRef source;
+    struct THRWaiterNode *next;
+} THRWaiterNode;
+
+static os_unfair_lock sTHRWaiterLock = OS_UNFAIR_LOCK_INIT;
+static THRWaiterNode *sTHRWaiters = NULL;
+
+static void THRWakeNoOp(void *info) { (void)info; }
+
+static void THRWakeOperation(const void *operation) {
+    if (!operation) return;
+    os_unfair_lock_lock(&sTHRWaiterLock);
+    for (THRWaiterNode *node = sTHRWaiters; node; node = node->next) {
+        if (node->operation == operation) {
+            CFRunLoopSourceSignal(node->source);
+            CFRunLoopWakeUp(node->runLoop);
+        }
+    }
+    os_unfair_lock_unlock(&sTHRWaiterLock);
+}
+
+static void THRCompleteAndWake(CFTypeRef aggregate, CFTypeRef leaf, uint64_t word2, uint64_t word3, SInt32 status, void *refcon) {
+    const void *operationKey = refcon;
+    THRComplete(aggregate, leaf, word2, word3, status, refcon);
+    THRWakeOperation(operationKey);
+}
+
+static void THRPump(THPrivateAudioRuntime *runtime) { [runtime pumpFor:0.05 sleepMicroseconds:0]; }
 static BOOL THRWait(THPrivateAudioRuntime *runtime, THROperation *operation, NSTimeInterval seconds, BOOL (^isShuttingDown)(void)) {
+    if (atomic_load(&operation->done) || isShuttingDown()) return atomic_load(&operation->done);
     NSTimeInterval end = [runtime uptime] + seconds;
-    while (!atomic_load(&operation->done) && !isShuttingDown() && [runtime uptime] < end) THRPump(runtime);
+    CFRunLoopRef loop = CFRunLoopGetCurrent();
+    CFRunLoopSourceContext context = {0};
+    context.perform = THRWakeNoOp;
+    CFRunLoopSourceRef source = CFRunLoopSourceCreate(kCFAllocatorDefault, 0, &context);
+    if (!source) {
+        while (!atomic_load(&operation->done) && !isShuttingDown() && [runtime uptime] < end) THRPump(runtime);
+        return atomic_load(&operation->done);
+    }
+    CFRunLoopAddSource(loop, source, kCFRunLoopDefaultMode);
+    THRWaiterNode node = { .operation = operation, .runLoop = loop, .source = source, .next = NULL };
+    os_unfair_lock_lock(&sTHRWaiterLock);
+    node.next = sTHRWaiters;
+    sTHRWaiters = &node;
+    os_unfair_lock_unlock(&sTHRWaiterLock);
+    @try {
+        while (!atomic_load(&operation->done) && !isShuttingDown()) {
+            NSTimeInterval remaining = end - [runtime uptime];
+            if (remaining <= 0) break;
+            NSTimeInterval step = MIN(remaining, 0.05);
+            [runtime pumpFor:step sleepMicroseconds:0];
+        }
+    } @finally {
+        os_unfair_lock_lock(&sTHRWaiterLock);
+        THRWaiterNode **cursor = &sTHRWaiters;
+        while (*cursor) {
+            if (*cursor == &node) {
+                *cursor = node.next;
+                break;
+            }
+            cursor = &(*cursor)->next;
+        }
+        os_unfair_lock_unlock(&sTHRWaiterLock);
+        CFRunLoopRemoveSource(loop, source, kCFRunLoopDefaultMode);
+        CFRunLoopSourceInvalidate(source);
+        CFRelease(source);
+    }
     return atomic_load(&operation->done);
 }
 static NSError *THRError(NSInteger code, NSString *message, NSDictionary *diagnostics) {
@@ -303,9 +370,8 @@ static BOOL THRLeafEligible(THPrivateAudioRuntime *runtime, CFTypeRef leaf, NSSt
     if (!THRLeafIdentity(runtime, leaf, identifier, diagnostics)) return NO;
     id features = THRRead(runtime, leaf, "kFigEndpointProperty_SupportedFeatures", diagnostics);
     if (!THRHasType(features, CFNumberGetTypeID()) || !([features unsignedLongLongValue] & 2)) return NO;
-    Class cls = [runtime classNamed:@"AVOutputDevice"]; SEL selector = NSSelectorFromString(@"outputDeviceWithFigEndpoint:");
-    Method factory = class_getClassMethod(cls, selector);
-    if (!factory || strcmp(method_getTypeEncoding(factory), "@24@0:8^{OpaqueFigEndpoint=}16")) return NO;
+    Class cls = [runtime classNamed:@"AVOutputDevice"]; SEL selector = TH_SEL("outputDeviceWithFigEndpoint:");
+    if (!THRuntimeTargetMatchesSelector(cls, selector, "@24@0:8^{OpaqueFigEndpoint=}16")) return NO;
     @try {
         id device = ((id (*)(id, SEL, CFTypeRef))objc_msgSend)(cls, selector, leaf);
         id deviceFeatures = [device valueForKey:@"deviceFeatures"];
@@ -681,13 +747,41 @@ static CFTypeRef THRCopyUniqueLeaf(THPrivateAudioRuntime *runtime, NSArray *rout
     } while ([_runtime uptime] < end);
     return NO;
 }
+- (void)refreshIdleLeafForView:(NSDictionary *)view {
+    // Pausing discovery while disconnected can cause AirPlayXPCHelper to
+    // dissociate the old leaf proxy even though the retained aggregate stays
+    // alive and local property reads on the old proxy still succeed. When the
+    // aggregate is idle and no owned transaction is active, adopt the unique
+    // eligible live leaf for the exact same receiver ID.
+    if (!_session.aggregate || _session.invalidated || !THRString(_session.identifier) ||
+        _transaction.owned || _transaction.add || _transaction.remove || _transaction.mustClean ||
+        ![self empty:view]) return;
+    NSArray *available = [_endpointDiscovery availableEndpointReferencesWithError:NULL];
+    if (!available.count) return;
+    NSMutableDictionary *refreshDiagnostics = [NSMutableDictionary dictionary];
+    CFTypeRef freshLeaf = THRCopyUniqueLeaf(_runtime, available, _session.identifier,
+                                            refreshDiagnostics, @"refreshLeafCandidates");
+    if (!freshLeaf) return;
+    @try {
+        if (!THRLeafEligible(_runtime, freshLeaf, _session.identifier, refreshDiagnostics)) return;
+        if (freshLeaf == _session.leaf) return;
+        [_session adoptLeaf:freshLeaf];
+        freshLeaf = NULL;
+        [self event:@"refreshedIdleLeaf" status:0];
+    } @finally {
+        if (freshLeaf) CFRelease(freshLeaf);
+    }
+}
 - (void)capture {
     if (_transaction.owned || _transaction.add || _transaction.remove) return;
     if (_session.aggregate) {
         NSDictionary *current = [self heldView];
         if (current && !_session.invalidated) {
             CFTypeRef buffered = THRCopyBuffered(_runtime, _session.context, _diagnostics);
-            if (!buffered) return; // Local or a transient read never discards a valid held route.
+            if (!buffered) {
+                [self refreshIdleLeafForView:current];
+                return; // Local or a transient read never discards a valid held route.
+            }
             BOOL same = NO;
             NSString *liveStreamUID = nil;
             @try {
@@ -698,7 +792,10 @@ static CFTypeRef THRCopyUniqueLeaf(THPrivateAudioRuntime *runtime, NSArray *rout
             // generation. Its aggregate ID alone cannot keep the old capture
             // current. A changed UID merely triggers candidate validation below;
             // only its complete selected-route readbacks may replace our refs.
-            if (same && (!THRString(liveStreamUID) || [liveStreamUID isEqual:_session.captureStreamUID])) return;
+            if (same && (!THRString(liveStreamUID) || [liveStreamUID isEqual:_session.captureStreamUID])) {
+                if (!THRString(liveStreamUID)) [self refreshIdleLeafForView:current];
+                return;
+            }
         }
         // Only a newly, fully verified system selection may replace old references.
         // Fresh ordinary getters also recover after the helper/service has restarted.
@@ -868,7 +965,7 @@ static CFTypeRef THRCopyUniqueLeaf(THPrivateAudioRuntime *runtime, NSArray *rout
         self->_transaction.removePhase = THRetainedRemovePhaseSubmitted;
         self->_transaction.removeSubmittedAt = [self->_runtime uptime];
         submitted = YES;
-        status = remove(self->_session.aggregate, self->_session.leaf, NULL, THRComplete, self->_transaction.remove);
+        status = remove(self->_session.aggregate, self->_session.leaf, NULL, THRCompleteAndWake, self->_transaction.remove);
     }); } @catch (NSException *exception) {
         if (!submitted) {
             THRReleaseOperation(_transaction.remove); THRReleaseOperation(_transaction.remove); _transaction.remove = NULL;
@@ -1226,21 +1323,30 @@ static CFTypeRef THRCopyUniqueLeaf(THPrivateAudioRuntime *runtime, NSArray *rout
             }
             return [identifiers sortedArrayUsingSelector:@selector(compare:)];
         };
-        NSString *memberContextID = THRRead(_runtime, _session.context, "kFigRoutingContextProperty_ContextUUID", memberReadStatus);
-        BOOL memberContextValid = _session.aggregate && !_session.invalidated && [memberContextID isEqual:_session.contextID] &&
-            [THRRead(_runtime, _session.context, "kFigRoutingContextProperty_ContextType", memberReadStatus) isEqual:@1];
-        NSArray *systemMemberIDs = routeMemberIDs(THRRoutes(_runtime, _session.context, memberReadStatus));
-        NSArray *rawMemberIDs = view[@"members"];
-        BOOL rawMemberIDsValid = rawMemberIDs && [NSSet setWithArray:rawMemberIDs].count == rawMemberIDs.count;
-        for (id identifier in rawMemberIDs) if (!THRString(identifier)) rawMemberIDsValid = NO;
-        rawMemberIDs = rawMemberIDsValid ? [rawMemberIDs sortedArrayUsingSelector:@selector(compare:)] : nil;
-        NSDictionary *latestMemberView = memberContextValid ?
-            [self view:_session.aggregate identifier:_session.aggregateID context:_session.contextID] : nil;
-        NSArray *latestSystemMemberIDs = routeMemberIDs(THRRoutes(_runtime, _session.context, memberReadStatus));
-        BOOL memberReadbackStable = memberContextValid && rawMemberIDs && systemMemberIDs &&
-            [view isEqual:latestMemberView] && [systemMemberIDs isEqual:latestSystemMemberIDs] &&
-            [memberContextID isEqual:THRRead(_runtime, _session.context, "kFigRoutingContextProperty_ContextUUID", memberReadStatus)];
-        BOOL selectedForComparison = selected && memberContextValid && [self selected:latestMemberView];
+        NSString *memberContextID = nil;
+        BOOL memberContextValid = NO;
+        NSArray *systemMemberIDs = nil;
+        NSArray *rawMemberIDs = nil;
+        NSDictionary *latestMemberView = nil;
+        BOOL memberReadbackStable = NO;
+        BOOL selectedForComparison = NO;
+        if (_session.aggregate && !_session.invalidated) {
+            memberContextID = THRRead(_runtime, _session.context, "kFigRoutingContextProperty_ContextUUID", memberReadStatus);
+            memberContextValid = [memberContextID isEqual:_session.contextID] &&
+                [THRRead(_runtime, _session.context, "kFigRoutingContextProperty_ContextType", memberReadStatus) isEqual:@1];
+            systemMemberIDs = routeMemberIDs(THRRoutes(_runtime, _session.context, memberReadStatus));
+            rawMemberIDs = view[@"members"];
+            BOOL rawMemberIDsValid = rawMemberIDs && [NSSet setWithArray:rawMemberIDs].count == rawMemberIDs.count;
+            for (id identifier in rawMemberIDs) if (!THRString(identifier)) rawMemberIDsValid = NO;
+            rawMemberIDs = rawMemberIDsValid ? [rawMemberIDs sortedArrayUsingSelector:@selector(compare:)] : nil;
+            latestMemberView = memberContextValid ?
+                [self view:_session.aggregate identifier:_session.aggregateID context:_session.contextID] : nil;
+            NSArray *latestSystemMemberIDs = routeMemberIDs(THRRoutes(_runtime, _session.context, memberReadStatus));
+            memberReadbackStable = memberContextValid && rawMemberIDs && systemMemberIDs &&
+                [view isEqual:latestMemberView] && [systemMemberIDs isEqual:latestSystemMemberIDs] &&
+                [memberContextID isEqual:THRRead(_runtime, _session.context, "kFigRoutingContextProperty_ContextUUID", memberReadStatus)];
+            selectedForComparison = selected && memberContextValid && [self selected:latestMemberView];
+        }
         NSString *memberComparison = !selectedForComparison || !memberReadbackStable ? @"unknown" :
             [systemMemberIDs isEqual:rawMemberIDs] ? @"matches" : @"mismatch";
         _diagnostics[@"systemRouteMemberComparison"] = @{
@@ -1345,7 +1451,11 @@ static CFTypeRef THRCopyUniqueLeaf(THPrivateAudioRuntime *runtime, NSArray *rout
                 NSLocalizedStringWithDefaultValue(@"native.retained.stream_selection_unconfirmed", nil, NSBundle.mainBundle, @"The system selection of the original AirPlay audio stream could not be confirmed.", @"AirPlay status or error shown to the user."), _diagnostics);
             return NO;
         }
-        if (_transaction.owned || _transaction.add || _transaction.remove || ![self empty:view] || ![self localUnselected] || !THRLeafEligible(_runtime, _session.leaf, identifier, _diagnostics)) {
+        if (_transaction.owned || _transaction.add || _transaction.remove || ![self empty:view] || ![self localUnselected]) {
+            if (error) *error = THRError(THRetainedAudioErrorUnsafeRoute, NSLocalizedStringWithDefaultValue(@"native.retained.route_unsafe", nil, NSBundle.mainBundle, @"The current route does not allow safe switching.", @"AirPlay status or error shown to the user."), _diagnostics); return NO;
+        }
+        [self refreshIdleLeafForView:view];
+        if (!THRLeafEligible(_runtime, _session.leaf, identifier, _diagnostics)) {
             if (error) *error = THRError(THRetainedAudioErrorUnsafeRoute, NSLocalizedStringWithDefaultValue(@"native.retained.route_unsafe", nil, NSBundle.mainBundle, @"The current route does not allow safe switching.", @"AirPlay status or error shown to the user."), _diagnostics); return NO;
         }
         THRAggregateOperation add = THRAggregateMethod(_runtime, _session.aggregate, 1, _diagnostics);
@@ -1367,7 +1477,7 @@ static CFTypeRef THRCopyUniqueLeaf(THPrivateAudioRuntime *runtime, NSArray *rout
             // the proxy throws before returning to the caller.
             attemptedThisCall = YES;
             self->_transaction.owned = YES;
-            status = add(self->_session.aggregate, self->_session.leaf, (__bridge CFDictionaryRef)options, THRComplete, self->_transaction.add);
+            status = add(self->_session.aggregate, self->_session.leaf, (__bridge CFDictionaryRef)options, THRCompleteAndWake, self->_transaction.add);
         })) {
             THRReleaseOperation(_transaction.add); THRReleaseOperation(_transaction.add); _transaction.add = NULL;
             if (error) *error = THRError(NSUserCancelledError, NSLocalizedStringWithDefaultValue(@"native.retained.connection_quitting", nil, NSBundle.mainBundle, @"The app is quitting. No connection request was submitted.", @"AirPlay status or error shown to the user."), _diagnostics);

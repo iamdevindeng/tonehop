@@ -29,6 +29,11 @@ THROperation *THRNewOperation(CFTypeRef aggregate, CFTypeRef leaf, CFTypeRef con
 - (void)adoptAggregate:(CFTypeRef)aggregate leaf:(CFTypeRef)leaf {
     [self releaseCapture]; _aggregate = aggregate; _leaf = leaf;
 }
+- (void)adoptLeaf:(CFTypeRef)leaf {
+    if (_leaf == leaf) { if (leaf) CFRelease(leaf); return; }
+    if (_leaf) CFRelease(_leaf);
+    _leaf = leaf;
+}
 - (void)copyReferencesFrom:(THRetainedRouteSession *)other {
     if (other == self) return;
     [self releaseAll];

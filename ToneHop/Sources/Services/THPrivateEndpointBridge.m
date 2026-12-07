@@ -75,8 +75,7 @@ static id THERead(THPrivateAudioRuntime *runtime, CFTypeRef object, NSString *sy
     }
 }
 
-static id THEReadBoolean(THPrivateAudioRuntime *runtime, CFTypeRef object, NSString *name, NSMutableDictionary *status, NSString *field) {
-    NSString *symbol = [@"kFigEndpointProperty_" stringByAppendingString:name];
+static id THEReadBoolean(THPrivateAudioRuntime *runtime, CFTypeRef object, NSString *symbol, NSMutableDictionary *status, NSString *field) {
     CFStringRef key = THEKey(runtime, symbol);
     if (!runtime.functions.getBoolean || !key) {
         status[field] = @{@"state":@"missingSymbol", @"symbol":symbol};
@@ -93,18 +92,13 @@ static id THEReadBoolean(THPrivateAudioRuntime *runtime, CFTypeRef object, NSStr
     }
 }
 
-static BOOL THEMatches(id target, NSString *name, const char *encoding) {
-    Method method = target ? class_getInstanceMethod(object_getClass(target), NSSelectorFromString(name)) : NULL;
-    return method && strcmp(method_getTypeEncoding(method), encoding) == 0;
-}
-
 static void THEAddDeviceTraits(THPrivateAudioRuntime *runtime, CFTypeRef endpoint, NSMutableDictionary *row, NSMutableDictionary *status) {
     Class deviceClass = [runtime classNamed:@"AVOutputDevice"];
-    NSString *selector = @"outputDeviceWithFigEndpoint:";
+    SEL selector = TH_SEL("outputDeviceWithFigEndpoint:");
     id device = nil;
     @try {
-        if (runtime.avRoutingAvailable && THEMatches(deviceClass, selector, "@24@0:8^{OpaqueFigEndpoint=}16"))
-            device = ((id (*)(id, SEL, CFTypeRef))objc_msgSend)(deviceClass, NSSelectorFromString(selector), endpoint);
+        if (runtime.avRoutingAvailable && THRuntimeTargetMatchesSelector(deviceClass, selector, "@24@0:8^{OpaqueFigEndpoint=}16"))
+            device = ((id (*)(id, SEL, CFTypeRef))objc_msgSend)(deviceClass, selector, endpoint);
     } @catch (NSException *exception) { status[@"wrapper"] = @{@"state":@"readFailed", @"exception":exception.name}; }
     id rawEndpointIdentifier = row[@"identifier"];
     id endpointIdentifier = [rawEndpointIdentifier isKindOfClass:NSString.class] ? [rawEndpointIdentifier copy] : NSNull.null;
@@ -239,6 +233,7 @@ static NSArray<NSDictionary *> *THEFieldIssueSummary(NSArray<NSDictionary *> *ro
     THEModeSet _setMode;
     NSUInteger _recoveryFailures;
     NSTimeInterval _nextRecoveryAt, _lastRecoveryAt;
+    BOOL _stopped;
 }
 @property (nonatomic, strong) NSDate *startedAt;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, id> *state;
@@ -282,7 +277,28 @@ static NSArray<NSDictionary *> *THEFieldIssueSummary(NSArray<NSDictionary *> *ro
         (unsigned long)incompleteDeviceCount, (unsigned long)issues.count, [parts componentsJoinedByString:@", "]);
 }
 
+- (void)releaseManagerWithMode:(NSString *)mode stopAction:(NSString *)stopAction {
+    if (_manager) {
+        // This raw setter changes shared browser state, not a per-client lease.
+        // Writing None here can override Control Center's ongoing discovery.
+        // The owning worker separately pauses/stops our scoped AV discovery session.
+        CFRelease(_manager);
+        _manager = NULL;
+        self.state[@"stopAction"] = stopAction;
+        self.state[@"mode"] = mode;
+    }
+    _setMode = NULL;
+    _recoveryFailures = 0;
+    _lastRecoveryAt = -THERecoveryRetryInterval;
+    _nextRecoveryAt = 0;
+    self.startedAt = nil;
+}
+
 - (BOOL)startWithError:(NSError **)error {
+    if (_stopped) {
+        if (error) *error = THEError(9, NSLocalizedStringWithDefaultValue(@"native.endpoint.not_started", nil, NSBundle.mainBundle, @"The AirPlay receiver discovery session has not started.", @"AirPlay status or error shown to the user."), self.diagnostics);
+        return NO;
+    }
     if (_manager) return YES;
     self.state = [@{@"mode":@"notStarted", @"managerStatus":NSNull.null,
         @"managerClassVersion":NSNull.null, @"startStatus":NSNull.null,
@@ -320,14 +336,14 @@ static NSArray<NSDictionary *> *THEFieldIssueSummary(NSArray<NSDictionary *> *ro
             if (!THPerformAudioMutation(_performIfRunning, ^{
                 startStatus = self->_setMode(self->_manager, detailed, NULL);
             })) {
-                [self stop];
+                [self releaseManagerWithMode:@"released" stopAction:@"releasedReference"];
                 if (error) *error = THEError(NSUserCancelledError, NSLocalizedStringWithDefaultValue(@"native.endpoint.quitting", nil, NSBundle.mainBundle, @"The app is quitting. AirPlay receiver discovery was not started.", @"AirPlay status or error shown to the user."), self.diagnostics);
                 return NO;
             }
             result = startStatus;
             self.state[@"startStatus"] = @(result);
             if (result) {
-                [self stop];
+                [self releaseManagerWithMode:@"released" stopAction:@"releasedReference"];
                 if (error) *error = THEError(4, NSLocalizedStringWithDefaultValue(@"native.endpoint.start_failed", nil, NSBundle.mainBundle, @"The system could not start AirPlay receiver discovery.", @"AirPlay status or error shown to the user."), self.diagnostics);
                 return NO;
             }
@@ -342,7 +358,7 @@ static NSArray<NSDictionary *> *THEFieldIssueSummary(NSArray<NSDictionary *> *ro
         self.startedAt = NSDate.date;
         return YES;
     } @catch (NSException *exception) {
-        [self stop];
+        [self releaseManagerWithMode:@"released" stopAction:@"releasedReference"];
         if (error) *error = THEError(5, [NSLocalizedStringWithDefaultValue(@"native.endpoint.start_exception", nil, NSBundle.mainBundle, @"Unable to start AirPlay receiver discovery: ", @"AirPlay status or error shown to the user. Followed by an unlocalized system exception name; preserve the trailing space.") stringByAppendingString:exception.name], self.diagnostics);
         return NO;
     }
@@ -466,20 +482,28 @@ static NSArray<NSDictionary *> *THEFieldIssueSummary(NSArray<NSDictionary *> *ro
             NSMutableDictionary *row = [NSMutableDictionary dictionary];
             row[@"referenceGroup"] = @(referenceGroup);
             NSMutableDictionary *status = [NSMutableDictionary dictionary];
-            NSDictionary *strings = @{@"identifier":@"ID", @"name":@"Name", @"type":@"Type",
-                @"subType":@"SubType", @"model":@"Model", @"routingContextUUID":@"RoutingContextUUID",
-                @"authorizationType":@"AuthorizationType"};
+            static NSDictionary<NSString *, NSString *> *strings, *numbers, *flags;
+            static dispatch_once_t propertyMapOnce;
+            dispatch_once(&propertyMapOnce, ^{
+                strings = @{@"identifier":@"kFigEndpointProperty_ID", @"name":@"kFigEndpointProperty_Name",
+                    @"type":@"kFigEndpointProperty_Type", @"subType":@"kFigEndpointProperty_SubType",
+                    @"model":@"kFigEndpointProperty_Model", @"routingContextUUID":@"kFigEndpointProperty_RoutingContextUUID",
+                    @"authorizationType":@"kFigEndpointProperty_AuthorizationType"};
+                numbers = @{@"supportedFeatures":@"kFigEndpointProperty_SupportedFeatures",
+                    @"activatedFeatures":@"kFigEndpointProperty_ActivatedFeatures",
+                    @"airPlaySecurity":@"kFigEndpointProperty_AirPlaySecurity"};
+                flags = @{@"isActivated":@"kFigEndpointProperty_IsActivated", @"isConnected":@"kFigEndpointProperty_IsConnected",
+                    @"isCached":@"kFigEndpointProperty_IsCached",
+                    @"isEligibleForAudioDeviceCreation":@"kFigEndpointProperty_IsEligibleForAudioDeviceCreation",
+                    @"isLocalDevice":@"kFigEndpointProperty_IsLocalDevice",
+                    @"isRemoteControlOnly":@"kFigEndpointProperty_IsRemoteControlOnly"};
+            });
             for (NSString *field in strings)
-                row[field] = THERead(_runtime, endpoint, [@"kFigEndpointProperty_" stringByAppendingString:strings[field]],
+                row[field] = THERead(_runtime, endpoint, strings[field],
                     _runtime.functions.copyString, CFStringGetTypeID(), status, field);
-            NSDictionary *numbers = @{@"supportedFeatures":@"SupportedFeatures", @"activatedFeatures":@"ActivatedFeatures",
-                @"airPlaySecurity":@"AirPlaySecurity"};
             for (NSString *field in numbers)
-                row[field] = THERead(_runtime, endpoint, [@"kFigEndpointProperty_" stringByAppendingString:numbers[field]],
+                row[field] = THERead(_runtime, endpoint, numbers[field],
                     _runtime.functions.copyNumber, CFNumberGetTypeID(), status, field);
-            NSDictionary *flags = @{@"isActivated":@"IsActivated", @"isConnected":@"IsConnected", @"isCached":@"IsCached",
-                @"isEligibleForAudioDeviceCreation":@"IsEligibleForAudioDeviceCreation", @"isLocalDevice":@"IsLocalDevice",
-                @"isRemoteControlOnly":@"IsRemoteControlOnly"};
             for (NSString *field in flags) row[field] = THEReadBoolean(_runtime, endpoint, flags[field], status, field);
             THEAddDeviceTraits(_runtime, endpoint, row, status);
             id streams = THERead(_runtime, endpoint, @"kFigEndpointProperty_Streams", _runtime.functions.copyArray, CFArrayGetTypeID(), status, @"streams");
@@ -521,21 +545,18 @@ static NSArray<NSDictionary *> *THEFieldIssueSummary(NSArray<NSDictionary *> *ro
     }
 }
 
+- (void)pause {
+    if (_stopped) return;
+    [self releaseManagerWithMode:@"paused" stopAction:@"pausedReference"];
+}
+
 - (void)stop {
-    if (_manager) {
-        // This raw setter changes shared browser state, not a per-client lease.
-        // Writing None here can override Control Center's ongoing discovery.
-        // The owning worker separately stops our scoped AV discovery session.
-        CFRelease(_manager);
-        _manager = NULL;
+    _stopped = YES;
+    [self releaseManagerWithMode:@"released" stopAction:@"releasedReference"];
+    if (self.state && [self.state[@"mode"] isEqualToString:@"paused"]) {
         self.state[@"stopAction"] = @"releasedReference";
         self.state[@"mode"] = @"released";
     }
-    _setMode = NULL;
-    _recoveryFailures = 0;
-    _lastRecoveryAt = -THERecoveryRetryInterval;
-    _nextRecoveryAt = 0;
-    self.startedAt = nil;
 }
 
 - (void)dealloc {

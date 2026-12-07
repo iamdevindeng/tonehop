@@ -44,9 +44,28 @@ static const char THDiscoveryTraceKey = 0;
 - (void)dealloc { self.trace.releasedSessions++; }
 @end
 
+struct OpaqueFigRoutingContext;
+
+@interface THDiscoveryGateFactory : NSObject
++ (id)routingContextFactory;
+- (SInt32)copySystemAudioContextWithAllocator:(CFAllocatorRef)allocator
+                                      options:(CFDictionaryRef)options
+                                      context:(struct OpaqueFigRoutingContext **)context;
+@end
+@implementation THDiscoveryGateFactory
++ (id)routingContextFactory { return [self new]; }
+- (SInt32)copySystemAudioContextWithAllocator:(CFAllocatorRef)allocator
+                                      options:(CFDictionaryRef)options
+                                      context:(struct OpaqueFigRoutingContext **)context {
+    if (context) *context = NULL;
+    return -12029;
+}
+@end
+
 @interface THDiscoveryGateRuntime : THPrivateAudioRuntimeFixture
 @property(nonatomic) Class discoveryClass;
 @property(nonatomic, strong) THDiscoveryGateTrace *trace;
+@property(nonatomic) BOOL exposeDeniedSystemContextFactory;
 @end
 @implementation THDiscoveryGateRuntime
 - (instancetype)initFixture {
@@ -61,7 +80,10 @@ static const char THDiscoveryTraceKey = 0;
     return self;
 }
 - (Class)classNamed:(NSString *)name {
-    return [name isEqual:@"AVOutputDeviceDiscoverySession"] ? self.discoveryClass : Nil;
+    if ([name isEqual:@"AVOutputDeviceDiscoverySession"]) return self.discoveryClass;
+    if (self.exposeDeniedSystemContextFactory && [name isEqual:@"AVFigRoutingContextOutputContextImpl"])
+        return THDiscoveryGateFactory.class;
+    return Nil;
 }
 - (void)dealloc {
     // Class registration is process-lifetime, as with real Objective-C classes;
@@ -188,5 +210,110 @@ static const char THDiscoveryTraceKey = 0;
     dispatch_semaphore_signal(releaseSetter);
     [self waitForExpectations:@[finished, drained] timeout:2];
     XCTAssertEqual(runtime.modes.count, 1u); XCTAssertEqual(runtime.managerReleases, 1u);
+}
+
+- (void)testAVPauseAndResumeReusesSessionAndPreservesPermissionCache {
+    THDiscoveryGateRuntime *runtime = [[THDiscoveryGateRuntime alloc] initFixture];
+    runtime.exposeDeniedSystemContextFactory = YES;
+    THAudioMutationGateHarness *gate = [THAudioMutationGateHarness new];
+    __block NSUInteger submissions = 0;
+    THPrivateAudioBridge *bridge = [[THPrivateAudioBridge alloc] initWithRuntime:runtime
+        performIfRunning:^BOOL(void (^operation)(void)) { submissions++; return [gate performIfRunning:operation]; }];
+    @autoreleasepool {
+        XCTAssertTrue([bridge startWithError:NULL]);
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2]));
+        XCTAssertEqual(submissions, 1u);
+        NSDictionary *firstSnapshot = [bridge snapshotWithError:NULL];
+        XCTAssertTrue([firstSnapshot[@"diagnostics"] containsString:@"factoryAttempts=1"]);
+
+        [bridge pause];
+        [bridge pause]; // Idempotent while already paused.
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0]));
+        XCTAssertEqual(runtime.trace.releasedSessions, 0u, @"Pause keeps the scoped AV session for reuse.");
+
+        XCTAssertTrue([bridge startWithError:NULL]);
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0, @2]));
+        XCTAssertEqual(submissions, 2u, @"Resume must still pass through the shutdown mutation gate.");
+        XCTAssertEqual(runtime.trace.releasedSessions, 0u);
+        NSDictionary *resumedSnapshot = [bridge snapshotWithError:NULL];
+        XCTAssertTrue([resumedSnapshot[@"diagnostics"] containsString:@"factoryAttempts=1"],
+                      @"Pause/resume must preserve the cached -12029 permission denial.");
+
+        [bridge stop];
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0, @2, @0]));
+    }
+    XCTAssertEqual(runtime.trace.releasedSessions, 1u);
+    NSError *error = nil;
+    XCTAssertFalse([bridge startWithError:&error], @"Stop is permanent.");
+    XCTAssertEqual(error.code, NSUserCancelledError);
+    XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0, @2, @0]));
+    XCTAssertEqual(submissions, 2u);
+    [gate close]; [self assertDrained:gate];
+}
+
+- (void)testAVPauseWhenNeverStartedAndStopAfterPauseEmitNoExtraModeWrites {
+    THDiscoveryGateRuntime *runtime = [[THDiscoveryGateRuntime alloc] initFixture];
+    THAudioMutationGateHarness *gate = [THAudioMutationGateHarness new];
+    THPrivateAudioBridge *bridge = [[THPrivateAudioBridge alloc] initWithRuntime:runtime
+        performIfRunning:^BOOL(void (^operation)(void)) { return [gate performIfRunning:operation]; }];
+    @autoreleasepool {
+        [bridge pause];
+        XCTAssertEqualObjects(runtime.trace.modes, @[]);
+        XCTAssertEqual(runtime.trace.releasedSessions, 0u);
+
+        XCTAssertTrue([bridge startWithError:NULL]);
+        [bridge pause];
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0]));
+        XCTAssertEqual(runtime.trace.releasedSessions, 0u);
+
+        [bridge stop];
+        [bridge pause];
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0]), @"Stop after pause must not double-emit mode 0.");
+    }
+    XCTAssertEqual(runtime.trace.releasedSessions, 1u);
+    [gate close]; [self assertDrained:gate];
+}
+
+- (void)testAVResumeAfterCloseRejectsWithoutWritingModeTwoOrDoubleZero {
+    THDiscoveryGateRuntime *runtime = [[THDiscoveryGateRuntime alloc] initFixture];
+    THAudioMutationGateHarness *gate = [THAudioMutationGateHarness new];
+    THPrivateAudioBridge *bridge = [[THPrivateAudioBridge alloc] initWithRuntime:runtime
+        performIfRunning:^BOOL(void (^operation)(void)) { return [gate performIfRunning:operation]; }];
+    @autoreleasepool {
+        XCTAssertTrue([bridge startWithError:NULL]);
+        [bridge pause];
+        [gate close];
+        NSError *error = nil;
+        XCTAssertFalse([bridge startWithError:&error]);
+        XCTAssertEqual(error.code, NSUserCancelledError);
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0]));
+        XCTAssertEqual(runtime.trace.releasedSessions, 0u);
+        [bridge stop];
+        XCTAssertEqualObjects(runtime.trace.modes, (@[@2, @0]));
+    }
+    XCTAssertEqual(runtime.trace.releasedSessions, 1u);
+    [self assertDrained:gate];
+}
+
+- (void)testEndpointResumeAfterCloseReleasesCandidateWithoutDetailedOrRawNone {
+    THPrivateAudioRuntimeFixture *runtime = [[THPrivateAudioRuntimeFixture alloc] initFixture];
+    THAudioMutationGateHarness *gate = [THAudioMutationGateHarness new];
+    THPrivateEndpointBridge *bridge = [[THPrivateEndpointBridge alloc] initWithRuntime:runtime
+        performIfRunning:^BOOL(void (^operation)(void)) { return [gate performIfRunning:operation]; }];
+    XCTAssertTrue([bridge startWithError:NULL]);
+    [bridge pause];
+    XCTAssertEqual(runtime.managerCopies, 1u);
+    XCTAssertEqual(runtime.managerReleases, 1u);
+    [gate close];
+    NSError *error = nil;
+    XCTAssertFalse([bridge startWithError:&error]);
+    XCTAssertEqual(error.code, NSUserCancelledError);
+    XCTAssertEqualObjects(runtime.modes, (@[@"kFigEndpointManagerDiscoveryMode_DetailedDiscovery"]));
+    XCTAssertEqual(runtime.managerCopies, 2u);
+    XCTAssertEqual(runtime.managerReleases, 2u);
+    XCTAssertEqualObjects(bridge.diagnostics[@"active"], @NO);
+    [bridge stop];
+    XCTAssertEqual(runtime.managerReleases, 2u);
+    [self assertDrained:gate];
 }
 @end

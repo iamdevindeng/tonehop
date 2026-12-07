@@ -3,30 +3,26 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
-static BOOL THDeviceEvidenceMatches(id device, NSString *name, const char *encoding) {
-    Method method = device ? class_getInstanceMethod(object_getClass(device), NSSelectorFromString(name)) : NULL;
-    return method && strcmp(method_getTypeEncoding(method), encoding) == 0;
-}
-
-static id THDeviceBooleanEvidence(id device, NSString *name) {
+static id THDeviceBooleanEvidence(id device, SEL selector) {
     @try {
-        if (!THDeviceEvidenceMatches(device, name, "B16@0:8")) return NSNull.null;
-        return @(((BOOL (*)(id, SEL))objc_msgSend)(device, NSSelectorFromString(name)));
+        if (!THRuntimeTargetMatchesSelector(device, selector, "B16@0:8")) return NSNull.null;
+        return @(((BOOL (*)(id, SEL))objc_msgSend)(device, selector));
     } @catch (__unused NSException *exception) { return NSNull.null; }
 }
 
 NSDictionary<NSString *, id> *THPrivateDeviceTraits(id device) {
     id features = NSNull.null;
     @try {
-        if (THDeviceEvidenceMatches(device, @"deviceFeatures", "Q16@0:8")) {
-            features = @(((NSUInteger (*)(id, SEL))objc_msgSend)(device, NSSelectorFromString(@"deviceFeatures")));
+        SEL featuresSel = TH_SEL("deviceFeatures");
+        if (THRuntimeTargetMatchesSelector(device, featuresSel, "Q16@0:8")) {
+            features = @(((NSUInteger (*)(id, SEL))objc_msgSend)(device, featuresSel));
         }
     } @catch (__unused NSException *exception) { }
     id supportsAudio = features == NSNull.null ? NSNull.null : @((BOOL)(([features unsignedIntegerValue] & 1) != 0));
     return @{@"deviceFeatures":features, @"supportsAudio":supportsAudio,
-             @"isCached":THDeviceBooleanEvidence(device, @"isCached"),
-             @"isDeviceDisabled":THDeviceBooleanEvidence(device, @"isDeviceDisabled"),
-             @"requiresAuthorization":THDeviceBooleanEvidence(device, @"requiresAuthorization")};
+             @"isCached":THDeviceBooleanEvidence(device, TH_SEL("isCached")),
+             @"isDeviceDisabled":THDeviceBooleanEvidence(device, TH_SEL("isDeviceDisabled")),
+             @"requiresAuthorization":THDeviceBooleanEvidence(device, TH_SEL("requiresAuthorization"))};
 }
 
 NSDictionary<NSString *, id> *THPrivateDeviceEligibility(id device) {
@@ -36,16 +32,17 @@ NSDictionary<NSString *, id> *THPrivateDeviceEligibility(id device) {
 
 id THPrivateDeviceIdentifier(id device) {
     @try {
-        if (!THDeviceEvidenceMatches(device, @"deviceID", "@16@0:8")) return NSNull.null;
-        id value = ((id (*)(id, SEL))objc_msgSend)(device, NSSelectorFromString(@"deviceID"));
+        SEL deviceIDSel = TH_SEL("deviceID");
+        if (!THRuntimeTargetMatchesSelector(device, deviceIDSel, "@16@0:8")) return NSNull.null;
+        id value = ((id (*)(id, SEL))objc_msgSend)(device, deviceIDSel);
         return [value isKindOfClass:NSString.class] && [value length] ? [value copy] : NSNull.null;
     } @catch (__unused NSException *exception) { return NSNull.null; }
 }
 
-static id THDeviceStringEvidence(id device, NSString *name) {
+static id THDeviceStringEvidence(id device, SEL selector) {
     @try {
-        if (!THDeviceEvidenceMatches(device, name, "@16@0:8")) return NSNull.null;
-        id value = ((id (*)(id, SEL))objc_msgSend)(device, NSSelectorFromString(name));
+        if (!THRuntimeTargetMatchesSelector(device, selector, "@16@0:8")) return NSNull.null;
+        id value = ((id (*)(id, SEL))objc_msgSend)(device, selector);
         return [value isKindOfClass:NSString.class] && [value length] ? [value copy] : NSNull.null;
     } @catch (__unused NSException *exception) { return NSNull.null; }
 }
@@ -54,19 +51,21 @@ NSString *THAudioDeviceSymbolForModelIdentifier(NSString *modelIdentifier, THPri
     @try {
         if (![modelIdentifier isKindOfClass:NSString.class] || !modelIdentifier.length) return nil;
         Class controller = [runtime classNamed:@"MPAVRoutingController"];
-        NSString *selector = @"_symbolNameForModelID:";
-        if (!THDeviceEvidenceMatches(controller, selector, "@24@0:8@16")) return nil;
-        id value = ((id (*)(id, SEL, id))objc_msgSend)(controller, NSSelectorFromString(selector), modelIdentifier);
+        SEL selector = TH_SEL("_symbolNameForModelID:");
+        if (!THRuntimeTargetMatchesSelector(controller, selector, "@24@0:8@16")) return nil;
+        id value = ((id (*)(id, SEL, id))objc_msgSend)(controller, selector, modelIdentifier);
         return [value isKindOfClass:NSString.class] && [value length] ? [value copy] : nil;
     } @catch (__unused NSException *exception) { return nil; }
 }
 
 NSDictionary<NSString *, id> *THPrivateDeviceIconEvidence(id device, THPrivateAudioRuntime *runtime) {
+    SEL modelSel = TH_SEL("modelID");
+    SEL symbolSel = TH_SEL("routeSymbolName");
     id identifier = THPrivateDeviceIdentifier(device);
-    id model = THDeviceStringEvidence(device, @"modelID");
-    id directSymbol = THDeviceStringEvidence(device, @"routeSymbolName");
-    id modelReadback = THDeviceStringEvidence(device, @"modelID");
-    id symbolReadback = THDeviceStringEvidence(device, @"routeSymbolName");
+    id model = THDeviceStringEvidence(device, modelSel);
+    id directSymbol = THDeviceStringEvidence(device, symbolSel);
+    id modelReadback = THDeviceStringEvidence(device, modelSel);
+    id symbolReadback = THDeviceStringEvidence(device, symbolSel);
     id identifierReadback = THPrivateDeviceIdentifier(device);
     BOOL identityStable = identifier != NSNull.null && [identifier isEqual:identifierReadback];
     BOOL modelStable = model != NSNull.null && [model isEqual:modelReadback];

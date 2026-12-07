@@ -246,4 +246,81 @@
         XCTAssertFalse(runtime.addCallbackPending); XCTAssertEqual(runtime.halWrites, writes); XCTAssertEqual(runtime.removes, 0u);
     }];
 }
+
+- (void)testIdleRetainedLeafRefreshesAfterDiscoveryPauseAndEndpointDissociation {
+    XCTestExpectation *finished = [self expectationWithDescription:@"idle retained leaf refreshes after discovery pause/resume"];
+    [[[NSThread alloc] initWithBlock:^{ @autoreleasepool {
+        THPrivateAudioRuntimeFixture *runtime = [[THPrivateAudioRuntimeFixture alloc] initFixture];
+        [runtime setAggregate:@"aggregate-A" receiver:@"receiver-A" streams:@[@"captured-stream"]];
+        [runtime selectSystemAggregate:@"aggregate-A"];
+        THPrivateEndpointBridge *endpoints = [[THPrivateEndpointBridge alloc] initWithRuntime:runtime
+            performIfRunning:^BOOL(void (^operation)(void)) { operation(); return YES; }];
+        XCTAssertTrue([endpoints startWithError:NULL]);
+        THRetainedSystemAudioBridge *bridge = [[THRetainedSystemAudioBridge alloc] initWithEndpointDiscovery:endpoints runtime:runtime];
+        XCTAssertEqualObjects([self snapshot:bridge][@"retained"][@"state"], @"selected");
+
+        // Leave to local speaker, then pause discovery while AirPlayXPCHelper dissociates leaf gen 0.
+        [runtime selectSystemAggregate:nil];
+        [runtime setAggregate:@"aggregate-A" receiver:nil streams:@[]];
+        [endpoints pause];
+        [runtime rotateDiscoveredEndpoints]; // leafGeneration 0 -> 1
+
+        NSMutableArray<NSNumber *> *addedLeafGenerations = [NSMutableArray array];
+        NSMutableArray<NSNumber *> *removedLeafGenerations = [NSMutableArray array];
+        runtime.onAddLeaf = ^SInt32(CFTypeRef leaf) {
+            NSNumber *leafGen = [(__bridge NSDictionary *)leaf objectForKey:@"leafGeneration"];
+            [addedLeafGenerations addObject:leafGen ?: @(-1)];
+            // Simulate -16723 kFigEndpointError_Dissociated if stale leaf gen 0 is submitted.
+            return [leafGen unsignedIntegerValue] == 0 ? -16723 : 0;
+        };
+        runtime.onRemoveLeaf = ^(CFTypeRef leaf) {
+            NSNumber *leafGen = [(__bridge NSDictionary *)leaf objectForKey:@"leafGeneration"];
+            [removedLeafGenerations addObject:leafGen ?: @(-1)];
+        };
+
+        // Snapshot while paused must not lazily wake discovery.
+        XCTAssertEqualObjects([self snapshot:bridge][@"retained"][@"state"], @"retained");
+        XCTAssertEqual(runtime.modes.count, 1u);
+
+        // Resume discovery (yielding fresh leaf gen 1) and select immediately without a prior snapshot.
+        XCTAssertTrue([endpoints startWithError:NULL]);
+        XCTAssertTrue([self select:bridge]);
+        XCTAssertEqual(runtime.adds, 1u);
+        XCTAssertEqualObjects(addedLeafGenerations, (@[@1]),
+                              @"selectIdentifier must refresh idle _session.leaf to fresh gen 1 instead of dissociated gen 0.");
+        XCTAssertEqualObjects(runtime.defaultUID, @"stream-A");
+        [self assertOwned:bridge];
+
+        // Rotating discovered endpoints while an owned transaction is active must NOT swap the leaf before Remove.
+        [runtime rotateDiscoveredEndpoints]; // leafGeneration 1 -> 2
+        (void)[self snapshot:bridge];
+        [runtime selectSystemAggregate:nil];
+        XCTAssertTrue([bridge completedLeaveIsShuttingDown:^{ return NO; }
+            performIfRunning:^BOOL(void (^operation)(void)) { operation(); return YES; } error:NULL]);
+        XCTAssertEqual(runtime.removes, 1u);
+        XCTAssertEqualObjects(removedLeafGenerations, (@[@1]),
+                              @"Active owned Remove must target the exact leaf generation (1) that was added.");
+        [self assertNotOwned:bridge];
+
+        // Now idle again: pause, rotate to gen 3, resume, snapshot (capture path refreshes leaf) and select.
+        [endpoints pause];
+        [runtime rotateDiscoveredEndpoints]; // leafGeneration 2 -> 3
+        runtime.onAddLeaf = ^SInt32(CFTypeRef leaf) {
+            NSNumber *leafGen = [(__bridge NSDictionary *)leaf objectForKey:@"leafGeneration"];
+            [addedLeafGenerations addObject:leafGen ?: @(-1)];
+            return [leafGen unsignedIntegerValue] < 3 ? -16723 : 0;
+        };
+        XCTAssertTrue([endpoints startWithError:NULL]);
+        XCTAssertEqualObjects([self snapshot:bridge][@"retained"][@"state"], @"retained");
+        XCTAssertTrue([self select:bridge]);
+        XCTAssertEqual(runtime.adds, 2u);
+        XCTAssertEqualObjects(addedLeafGenerations, (@[@1, @3]));
+
+        runtime.onAddLeaf = nil; runtime.onRemoveLeaf = nil;
+        XCTAssertTrue([bridge shutdownWithError:NULL]);
+        [endpoints stop];
+        [finished fulfill];
+    }}] start];
+    [self waitForExpectations:@[finished] timeout:5];
+}
 @end

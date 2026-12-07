@@ -488,6 +488,21 @@ final class AudioVolumeTransactionTests: XCTestCase {
         XCTAssertEqual(events.filter { $0 == .unmute(0.65) }.count, 1)
     }
 
+    func testUnmutedConfirmedWriteSkipsRedundantPreUnmuteReadback() async throws {
+        let access = VolumeTransactionFixture(states: [
+            .init(value: 0.2, mute: .unmuted, canUnmute: true),
+            .init(value: 0.6, mute: .unmuted, canUnmute: true),
+        ])
+
+        let result = try await run(0.6, access: access)
+        let events = await access.recordedEvents()
+
+        XCTAssertNil(result.issue)
+        XCTAssertEqual(result.snapshot.value, 0.6)
+        XCTAssertEqual(events, [.read(0.2, .unmuted), .volume(0.6), .read(0.6, .unmuted)],
+                       "An already-confirmed unmuted write needs no second pre-unmute readback.")
+    }
+
     private func equivalentTarget() -> AudioVolumeEquivalentTarget {
         .init(scalar: 0.4375, decibels: -10, range: .init(minimum: -80, maximum: 0))
     }

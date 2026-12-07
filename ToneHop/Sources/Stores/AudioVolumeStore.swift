@@ -6,6 +6,7 @@ import Observation
 @MainActor @Observable
 final class AudioVolumeStore {
     private(set) var rows: [String: AudioVolumeRowState] = [:]
+    private(set) var hintDeviceIDs: Set<String> = []
     private(set) var isPaused = false
     private(set) var isClosed = false
     private(set) var observationIssue: AudioVolumeIssue?
@@ -16,6 +17,8 @@ final class AudioVolumeStore {
     @ObservationIgnored private let throttle: Duration
     @ObservationIgnored private let pollingInterval: Duration
     @ObservationIgnored private var bindings: [AudioVolumeBinding] = []
+    @ObservationIgnored private var isActiveDeviceScoped = false
+    @ObservationIgnored private var activeDeviceID: String?
     @ObservationIgnored private var tasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored private var writers: [String: UUID] = [:]
     @ObservationIgnored private var activeRequests = Set<String>()
@@ -24,6 +27,7 @@ final class AudioVolumeStore {
     @ObservationIgnored private var pending: [String: Request] = [:]
     @ObservationIgnored private var latestSequence: [String: UInt64] = [:]
     @ObservationIgnored private var editing = Set<String>()
+    @ObservationIgnored private var resolvedDragTargets: [String: AudioVolumeTarget] = [:]
     @ObservationIgnored private var sequence: UInt64 = 0
     @ObservationIgnored private var observationID: UUID?
     @ObservationIgnored private var monitor: Task<Void, Never>?
@@ -58,6 +62,20 @@ final class AudioVolumeStore {
     }
 
     func updateBindings(_ newBindings: [AudioVolumeBinding]) {
+        applyBindings(newBindings, activeDeviceChanged: false)
+    }
+
+    /// Scopes hidden-panel volume refreshes to the currently active device so
+    /// background callbacks only query the device displayed in the menu bar.
+    func updateBindings(_ newBindings: [AudioVolumeBinding], activeDeviceID: String?) {
+        guard !isClosed else { return }
+        let activeChanged = !isActiveDeviceScoped || self.activeDeviceID != activeDeviceID
+        isActiveDeviceScoped = true
+        self.activeDeviceID = activeDeviceID
+        applyBindings(newBindings, activeDeviceChanged: activeChanged)
+    }
+
+    private func applyBindings(_ newBindings: [AudioVolumeBinding], activeDeviceChanged: Bool) {
         guard !isClosed else { return }
         let grouped = Dictionary(grouping: newBindings, by: \.deviceID)
         let safeBindings = grouped.keys.sorted().compactMap { id -> AudioVolumeBinding? in
@@ -68,30 +86,40 @@ final class AudioVolumeStore {
             }
             return first
         }
-        guard safeBindings != bindings else { return }
-        bindings = safeBindings
-        var next: [String: AudioVolumeRowState] = [:]
-        for binding in safeBindings {
-            if let previous = rows[binding.deviceID], previous.target == binding.target, binding.target != nil {
-                next[binding.deviceID] = previous
-            } else {
-                invalidate(binding.deviceID)
-                operationIssues[binding.deviceID] = nil
-                readFailures = readFailures.filter { $0.key.deviceID != binding.deviceID }
-                next[binding.deviceID] = AudioVolumeRowState(deviceID: binding.deviceID, target: binding.target,
-                    issue: binding.target == nil ? binding.unavailableReason : nil)
+        let bindingsChanged = safeBindings != bindings
+        guard bindingsChanged || activeDeviceChanged else { return }
+        if bindingsChanged {
+            bindings = safeBindings
+            var next: [String: AudioVolumeRowState] = [:]
+            for binding in safeBindings {
+                if let previous = rows[binding.deviceID], previous.target == binding.target, binding.target != nil {
+                    next[binding.deviceID] = previous
+                } else {
+                    invalidate(binding.deviceID)
+                    operationIssues[binding.deviceID] = nil
+                    readFailures = readFailures.filter { $0.key.deviceID != binding.deviceID }
+                    next[binding.deviceID] = AudioVolumeRowState(deviceID: binding.deviceID, target: binding.target,
+                        issue: binding.target == nil ? binding.unavailableReason : nil)
+                }
+            }
+            for id in rows.keys where next[id] == nil {
+                invalidate(id)
+                operationIssues[id] = nil
+                readFailures = readFailures.filter { $0.key.deviceID != id }
+            }
+            if rows != next {
+                rows = next
+                syncHintDeviceIDs()
             }
         }
-        for id in rows.keys where next[id] == nil {
-            invalidate(id)
-            operationIssues[id] = nil
-            readFailures = readFailures.filter { $0.key.deviceID != id }
-        }
-        rows = next
         guard !isPaused else { return }
-        updateMonitoring()
-        observe()
-        refresh()
+        if bindingsChanged {
+            observe()
+            refresh()
+            updateMonitoring(sleepFirst: true)
+        } else if activeDeviceChanged, activeDeviceID != nil {
+            refresh()
+        }
     }
 
     func beginEditing(_ deviceID: String) {
@@ -102,14 +130,17 @@ final class AudioVolumeStore {
     func setVolume(_ value: Float, for deviceID: String, isFinal: Bool = false) {
         guard !isPaused, !isClosed, let row = rows[deviceID], row.canWrite, let target = row.target else { return }
         guard AudioVolumeScalar.validScalar(value) else {
-            rows[deviceID]?.issue = .invalidValue
+            updateRow(deviceID) { $0.issue = .invalidValue }
             reportOperationFailure(.invalidValue)
             return
         }
         sequence &+= 1
         latestSequence[deviceID] = sequence
-        if isFinal { editing.remove(deviceID) }
-        rows[deviceID]?.draftValue = value
+        if isFinal {
+            editing.remove(deviceID)
+            resolvedDragTargets[deviceID] = nil
+        }
+        updateRow(deviceID) { $0.draftValue = value }
         // The previous operation remains unresolved until this request returns.
         // A queued preview alone cannot confirm that its failure is repaired.
         pending[deviceID]?.permit.cancel()
@@ -124,16 +155,31 @@ final class AudioVolumeStore {
 
     func endEditing(_ deviceID: String) {
         editing.remove(deviceID)
+        resolvedDragTargets[deviceID] = nil
         if let value = rows[deviceID]?.draftValue { setVolume(value, for: deviceID, isFinal: true) }
     }
 
     func refresh() {
         guard !isPaused, !isClosed else { return }
-        for binding in bindings {
+        let targetsToRefresh: [AudioVolumeBinding]
+        if !isPollingActive && isActiveDeviceScoped {
+            if let activeDeviceID {
+                targetsToRefresh = bindings.filter { $0.deviceID == activeDeviceID }
+            } else {
+                targetsToRefresh = []
+            }
+        } else {
+            targetsToRefresh = bindings
+        }
+        for binding in targetsToRefresh {
             guard let target = binding.target, readers[binding.deviceID] == nil,
                   writers[binding.deviceID] == nil, !editing.contains(binding.deviceID) else { continue }
             let expectedSequence = latestSequence[binding.deviceID]
-            rows[binding.deviceID]?.isReading = true
+            // Only expose reading state when no confirmed snapshot exists yet;
+            // silent background refreshes keep steady rows free of @Observable churn.
+            if rows[binding.deviceID]?.snapshot == nil {
+                updateRow(binding.deviceID) { $0.isReading = true }
+            }
             let id = launch { [weak self, provider] in
                 do {
                     let snapshot = try await provider.readVolume(for: target)
@@ -149,22 +195,27 @@ final class AudioVolumeStore {
                     let refreshedIssue = self.operationIssues[target.deviceID] ??
                         Self.refreshedIssue(snapshot, previous: self.rows[target.deviceID]?.issue)
                     self.recordReadFailure(snapshot.capability.issue, for: target)
-                    self.rows[target.deviceID]?.snapshot = snapshot
-                    self.rows[target.deviceID]?.issue = refreshedIssue
+                    self.updateRow(target.deviceID) {
+                        $0.snapshot = snapshot
+                        $0.issue = refreshedIssue
+                    }
                 } catch {
                     guard let self, !Task.isCancelled, !self.isPaused, !self.isClosed,
                           self.rows[target.deviceID]?.target == target,
                           self.latestSequence[target.deviceID] == expectedSequence,
                           self.writers[target.deviceID] == nil else { return }
-                    self.rows[target.deviceID]?.snapshot = nil
                     let issue = Self.issue(error)
                     self.recordReadFailure(issue, for: target)
-                    self.rows[target.deviceID]?.issue = self.operationIssues[target.deviceID] ?? issue
+                    let nextIssue = self.operationIssues[target.deviceID] ?? issue
+                    self.updateRow(target.deviceID) {
+                        $0.snapshot = nil
+                        $0.issue = nextIssue
+                    }
                 }
             } completion: { [weak self] taskID in
                 guard let self, self.readers[target.deviceID] == taskID else { return }
                 self.readers[target.deviceID] = nil
-                self.rows[target.deviceID]?.isReading = false
+                self.updateRow(target.deviceID) { $0.isReading = false }
                 if Task.isCancelled { self.refresh() }
             }
             readers[binding.deviceID] = id
@@ -175,15 +226,18 @@ final class AudioVolumeStore {
     /// are dispatched. Cancellation alone never declares a remote write absent.
     func pause() {
         guard !isClosed else { return }
-        isPaused = true
+        if !isPaused { isPaused = true }
         for request in pending.values { request.permit.cancel() }
         for permit in permits.values { permit.cancel() }
         pending.removeAll()
         editing.removeAll()
+        resolvedDragTargets.removeAll()
         monitor?.cancel()
         monitor = nil
         for task in tasks.values { task.cancel() }
-        for id in rows.keys { rows[id]?.draftValue = nil }
+        for id in rows.keys {
+            updateRow(id) { $0.draftValue = nil }
+        }
     }
 
     func drain() async {
@@ -198,21 +252,24 @@ final class AudioVolumeStore {
     func setPollingActive(_ active: Bool) {
         guard !isClosed, isPollingActive != active else { return }
         isPollingActive = active
-        updateMonitoring()
         if active { refresh() }
+        updateMonitoring(sleepFirst: active)
     }
 
     func resume() {
         guard !isClosed else { return }
-        isPaused = false
+        if isPaused { isPaused = false }
+        resolvedDragTargets.removeAll()
         // Admission stays closed per row until a fresh read restores capability.
         for id in rows.keys {
-            rows[id]?.snapshot = nil
-            rows[id]?.draftValue = nil
+            updateRow(id) {
+                $0.snapshot = nil
+                $0.draftValue = nil
+            }
         }
-        updateMonitoring()
         observe()
         refresh()
+        updateMonitoring(sleepFirst: true)
     }
 
     /// The owning hardware lifecycle closes its existing HAL gate first.
@@ -232,6 +289,7 @@ final class AudioVolumeStore {
         permits[deviceID]?.cancel()
         pending[deviceID] = nil
         editing.remove(deviceID)
+        resolvedDragTargets[deviceID] = nil
         sequence &+= 1
         latestSequence[deviceID] = sequence
         if let writer = writers[deviceID] { tasks[writer]?.cancel() }
@@ -240,7 +298,7 @@ final class AudioVolumeStore {
 
     private func startWriter(_ deviceID: String) {
         guard writers[deviceID] == nil, pending[deviceID] != nil, !isPaused, !isClosed else { return }
-        rows[deviceID]?.isWriting = true
+        updateRow(deviceID) { $0.isWriting = true }
         let id = launch { [weak self, provider, throttle] in
             guard let self else { return }
             do {
@@ -257,7 +315,21 @@ final class AudioVolumeStore {
                 let result: AudioVolumeWriteResult
                 var isWritingToProvider = false
                 do {
-                    let resolved = try await self.resolveTarget(deviceID)
+                    // Reuse the target already validated for this active drag
+                    // session on intermediate ticks; resolve fresh on drag
+                    // start, final commit, or any standalone write.
+                    let resolved: AudioVolumeTarget
+                    if !request.isFinal, self.editing.contains(deviceID),
+                       self.resolvedDragTargets[deviceID] == request.target {
+                        resolved = request.target
+                    } else {
+                        resolved = try await self.resolveTarget(deviceID)
+                        if !request.isFinal, self.editing.contains(deviceID), resolved == request.target {
+                            self.resolvedDragTargets[deviceID] = resolved
+                        } else {
+                            self.resolvedDragTargets[deviceID] = nil
+                        }
+                    }
                     try Task.checkCancellation()
                     guard resolved == request.target, self.rows[deviceID]?.target == resolved,
                           self.latestSequence[deviceID] == request.sequence,
@@ -267,13 +339,16 @@ final class AudioVolumeStore {
                     try Self.validate(result.snapshot, for: resolved)
                 }
                 catch {
+                    if !Task.isCancelled { self.resolvedDragTargets[deviceID] = nil }
                     guard !Task.isCancelled, !self.isPaused, !self.isClosed,
                           self.rows[deviceID]?.target == request.target,
                           self.latestSequence[deviceID] == request.sequence else { return }
-                    self.rows[deviceID]?.draftValue = nil
                     let issue = Self.issue(error, isWrite: isWritingToProvider)
                     self.operationIssues[deviceID] = issue
-                    self.rows[deviceID]?.issue = issue
+                    self.updateRow(deviceID) {
+                        $0.draftValue = nil
+                        $0.issue = issue
+                    }
                     self.reportOperationFailure(issue)
                     // Read-only reconciliation of a failed write. Do not retry
                     // the setter or fabricate an unchanged remote state.
@@ -281,7 +356,7 @@ final class AudioVolumeStore {
                        (try? Self.validate(actual, for: request.target)) != nil,
                        !Task.isCancelled, self.rows[deviceID]?.target == request.target,
                        self.latestSequence[deviceID] == request.sequence, actual.target == request.target {
-                        self.rows[deviceID]?.snapshot = actual
+                        self.updateRow(deviceID) { $0.snapshot = actual }
                     }
                     return
                 }
@@ -289,18 +364,22 @@ final class AudioVolumeStore {
                       self.rows[deviceID]?.target == request.target,
                       self.latestSequence[deviceID] == request.sequence,
                       result.snapshot.target == request.target else { return }
-                self.rows[deviceID]?.snapshot = result.snapshot
                 self.operationIssues[deviceID] = result.issue
-                self.rows[deviceID]?.issue = result.issue ?? result.snapshot.capability.issue
+                let nextIssue = result.issue ?? result.snapshot.capability.issue
+                let clearDraft = !self.editing.contains(deviceID)
+                self.updateRow(deviceID) {
+                    $0.snapshot = result.snapshot
+                    $0.issue = nextIssue
+                    if clearDraft { $0.draftValue = nil }
+                }
                 if let issue = result.issue { self.reportOperationFailure(issue) }
-                if !self.editing.contains(deviceID) { self.rows[deviceID]?.draftValue = nil }
             } catch { /* Cancellation leaves the registered call tracked until it returns. */ }
         } completion: { [weak self] taskID in
             guard let self, self.writers[deviceID] == taskID else { return }
             self.writers[deviceID] = nil
             self.activeRequests.remove(deviceID)
             self.permits[deviceID] = nil
-            self.rows[deviceID]?.isWriting = false
+            self.updateRow(deviceID) { $0.isWriting = false }
             self.startWriter(deviceID)
             if Task.isCancelled { self.refresh() }
         }
@@ -318,12 +397,12 @@ final class AudioVolumeStore {
                 try Task.checkCancellation()
                 try await provider.observeVolumeChanges(targets: targets) { delivery.signal() }
                 if !Task.isCancelled {
-                    self?.observationIssue = nil
+                    if self?.observationIssue != nil { self?.observationIssue = nil }
                     self?.updateMonitoring()
                 }
             } catch {
                 if !Task.isCancelled {
-                    self?.observationIssue = .listenerUnavailable
+                    if self?.observationIssue != .listenerUnavailable { self?.observationIssue = .listenerUnavailable }
                     self?.updateMonitoring()
                 }
             }
@@ -334,7 +413,7 @@ final class AudioVolumeStore {
 
     private var needsPolling: Bool { isPollingActive || observationIssue != nil }
 
-    private func updateMonitoring() {
+    private func updateMonitoring(sleepFirst: Bool = false) {
         guard !isPaused, !isClosed, needsPolling else {
             monitor?.cancel()
             monitor = nil
@@ -343,11 +422,38 @@ final class AudioVolumeStore {
         guard monitor == nil else { return }
         monitor = Task { [weak self, pollingInterval] in
             var nextObservationRetry = ContinuousClock.now.advanced(by: .seconds(30))
+            var skipInitialTick = sleepFirst
             while !Task.isCancelled {
+                if skipInitialTick {
+                    skipInitialTick = false
+                    do { try await Task.sleep(for: pollingInterval) } catch { return }
+                    continue
+                }
                 guard self?.periodicTick(nextObservationRetry: &nextObservationRetry) == true else { return }
                 do { try await Task.sleep(for: pollingInterval) } catch { return }
             }
         }
+    }
+
+    private func updateRow(_ deviceID: String, _ update: (inout AudioVolumeRowState) -> Void) {
+        guard var row = rows[deviceID] else { return }
+        let previous = row
+        update(&row)
+        guard row != previous else { return }
+        rows[deviceID] = row
+        if row.hasHint {
+            if !hintDeviceIDs.contains(deviceID) { hintDeviceIDs.insert(deviceID) }
+        } else {
+            if hintDeviceIDs.contains(deviceID) { hintDeviceIDs.remove(deviceID) }
+        }
+    }
+
+    private func syncHintDeviceIDs() {
+        var next = Set<String>()
+        for (id, row) in rows where row.hasHint {
+            next.insert(id)
+        }
+        if hintDeviceIDs != next { hintDeviceIDs = next }
     }
 
     private func periodicTick(nextObservationRetry: inout ContinuousClock.Instant) -> Bool {

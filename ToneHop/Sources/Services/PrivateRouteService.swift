@@ -47,11 +47,24 @@ struct PrivateRouteSnapshot: Sendable, Equatable {
     var selectedVolumeAssociation: SystemRouteVolumeAssociation? = nil
     var confirmedShortcutIdentifiers: Set<String> = []
     var discovery: AudioDiscoverySourceInventory = .unconfirmed
+
+    /// Exclude diagnostic text from state-change equality so metadata/counter
+    /// drift never defeats snapshot deduplication or triggers UI refreshes.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.routes == rhs.routes &&
+            lhs.warning == rhs.warning &&
+            lhs.systemRouteMemberComparison == rhs.systemRouteMemberComparison &&
+            lhs.sourceHealth == rhs.sourceHealth &&
+            lhs.selectedVolumeAssociation == rhs.selectedVolumeAssociation &&
+            lhs.confirmedShortcutIdentifiers == rhs.confirmedShortcutIdentifiers &&
+            lhs.discovery == rhs.discovery
+    }
 }
 
 /// Value-only boundary also used to exercise the deferred-failure lifecycle
 /// without launching discovery or touching the system's audio route.
 protocol PrivateRouteWorking: Sendable {
+    func setDiscoveryActive(_ active: Bool) async
     func read() async -> PrivateRouteSnapshot
     func reconcileRuntimeState() async throws
     func submit(identifier: String) async throws
@@ -63,6 +76,7 @@ protocol PrivateRouteWorking: Sendable {
 }
 
 extension PrivateRouteWorking {
+    func setDiscoveryActive(_ active: Bool) async {}
     func reconcileRuntimeState() async throws {}
     func ownedStreamForExit() async throws -> OwnedRouteExitEvidence? {
         throw AudioServiceError.unavailable(String(localized: "audio.exit_check_unsupported", defaultValue: "The current audio service does not support checking cleanup before quitting."))
@@ -85,6 +99,8 @@ private actor PrivateRouteWorker: PrivateRouteWorking {
     private lazy var retained = THRetainedSystemAudioBridge(endpointDiscovery: endpoints)
     private let shutdownSignal: AudioShutdownSignal
     private var stopped = false
+    private var discoveryActive = false
+    private var cachedDeviceIcons: [String: AudioDeviceIcon] = [:]
 
     init(shutdownSignal: AudioShutdownSignal) { self.shutdownSignal = shutdownSignal }
 
@@ -92,23 +108,54 @@ private actor PrivateRouteWorker: PrivateRouteWorking {
         PrivateRouteSnapshot(routes: [], warning: nil, diagnostics: "Audio route discovery stopped")
     }
 
+    func setDiscoveryActive(_ active: Bool) {
+        if active {
+            guard !stopped, !shutdownSignal.isShuttingDown, !discoveryActive else { return }
+            // Start the scoped AV session first so audiomxd registers Detailed
+            // before the raw endpoint manager requests DetailedDiscovery.
+            try? bridge.start()
+            guard !stopped, !shutdownSignal.isShuttingDown else {
+                bridge.pause()
+                return
+            }
+            try? endpoints.start()
+            guard !stopped, !shutdownSignal.isShuttingDown else {
+                endpoints.pause()
+                bridge.pause()
+                return
+            }
+            discoveryActive = true
+        } else {
+            guard discoveryActive else { return }
+            discoveryActive = false
+            // Release raw endpoint reference first without writing raw None,
+            // then withdraw this process's scoped AV discovery request.
+            endpoints.pause()
+            bridge.pause()
+        }
+    }
+
     func read() -> PrivateRouteSnapshot {
         guard !shutdownSignal.isShuttingDown else { return stoppedSnapshot }
-        // Keep the scoped AV session and the existing raw Detailed discovery
-        // needed for endpoint access. Raw shutdown only releases its reference;
-        // the AV session withdraws this client's scoped discovery request.
         let av: AVRouteDiscoveryEvidence
-        do {
-            av = PrivateRouteSnapshotAdapter.avDiscovery(try bridge.snapshot())
-        } catch {
-            av = .failed(error)
-        }
-        guard !shutdownSignal.isShuttingDown else { return stoppedSnapshot }
         let endpointEvidence: EndpointDiscoveryEvidence
-        do {
-            endpointEvidence = PrivateRouteSnapshotAdapter.endpointDiscovery(try endpoints.snapshot())
-        } catch {
-            endpointEvidence = .failed(error)
+        if discoveryActive {
+            // Keep the scoped AV session and raw Detailed discovery active only
+            // while an explicit discovery demand is held.
+            do {
+                av = PrivateRouteSnapshotAdapter.avDiscovery(try bridge.snapshot())
+            } catch {
+                av = .failed(error)
+            }
+            guard !shutdownSignal.isShuttingDown else { return stoppedSnapshot }
+            do {
+                endpointEvidence = PrivateRouteSnapshotAdapter.endpointDiscovery(try endpoints.snapshot())
+            } catch {
+                endpointEvidence = .failed(error)
+            }
+        } else {
+            av = .paused
+            endpointEvidence = .paused
         }
         guard !shutdownSignal.isShuttingDown else { return stoppedSnapshot }
         let selectionEvidence: SystemSelectionEvidence
@@ -127,8 +174,20 @@ private actor PrivateRouteWorker: PrivateRouteWorking {
             retainedEvidence = .failed(error)
         }
         guard !shutdownSignal.isShuttingDown else { return stoppedSnapshot }
-        return PrivateRouteCatalog.merge(av: av, endpoints: endpointEvidence,
-                                         selection: selectionEvidence, retained: retainedEvidence)
+        let merged = PrivateRouteCatalog.merge(av: av, endpoints: endpointEvidence,
+                                               selection: selectionEvidence, retained: retainedEvidence,
+                                               cachedIcons: cachedDeviceIcons)
+        if discoveryActive {
+            let conflicts = av.bindingIdentity.conflicted.union(endpointEvidence.bindingIdentity.conflicted)
+                .union(av.discovery.conflictedIdentifiers).union(endpointEvidence.discovery.conflictedIdentifiers)
+            for identifier in conflicts { cachedDeviceIcons[identifier] = nil }
+            for route in merged.routes where !conflicts.contains(route.identifier) {
+                if route.icon.source == .systemSymbol {
+                    cachedDeviceIcons[route.identifier] = route.icon
+                }
+            }
+        }
+        return merged
     }
 
     func submit(identifier: String) throws {
@@ -197,6 +256,8 @@ private actor PrivateRouteWorker: PrivateRouteWorking {
     func stop() throws {
         guard !stopped else { return }
         stopped = true
+        discoveryActive = false
+        cachedDeviceIcons.removeAll()
         // These sessions belong to the App. Stop them even if one bridge reports
         // an internal release error; output selection is never part of shutdown.
         defer {
@@ -216,9 +277,17 @@ final class PrivateRouteService {
     private var latestServiceGeneration: UUID?
     private let cleanupRetryDelay: Duration
     private let runtimePollDelay: Duration
+    private let discoveryWarmupDelay: Duration
+    private let selectionReadbackTimeout: Duration
+    private let selectionReadbackInterval: Duration
     private var monitor: Task<Void, Never>?
     private var started = false
     private var periodicObservation = true
+    private var desiredDiscoveryActive = false
+    private var appliedDiscoveryActive = false
+    private var discoverySyncTask: Task<Void, Never>?
+    private var discoveryWarmupTask: Task<Void, Never>?
+    private var discoveryWarmupRevision = 0
     private var runtimeTask: Task<Void, Never>?
     private var needsRuntimeReconcile = false
     private struct FailedSelectionCleanupRequest {
@@ -238,14 +307,23 @@ final class PrivateRouteService {
         worker = PrivateRouteWorker(shutdownSignal: signal)
         cleanupRetryDelay = .seconds(1)
         runtimePollDelay = .seconds(3)
+        discoveryWarmupDelay = .milliseconds(400)
+        selectionReadbackTimeout = .seconds(12)
+        selectionReadbackInterval = .milliseconds(350)
     }
 
     init(worker: any PrivateRouteWorking, shutdownSignal: AudioShutdownSignal,
-         cleanupRetryDelay: Duration = .seconds(1), runtimePollDelay: Duration = .seconds(3)) {
+         cleanupRetryDelay: Duration = .seconds(1), runtimePollDelay: Duration = .seconds(3),
+         discoveryWarmupDelay: Duration = .milliseconds(400),
+         selectionReadbackTimeout: Duration = .seconds(12),
+         selectionReadbackInterval: Duration = .milliseconds(350)) {
         self.worker = worker
         self.shutdownSignal = shutdownSignal
         self.cleanupRetryDelay = cleanupRetryDelay
         self.runtimePollDelay = runtimePollDelay
+        self.discoveryWarmupDelay = discoveryWarmupDelay
+        self.selectionReadbackTimeout = selectionReadbackTimeout
+        self.selectionReadbackInterval = selectionReadbackInterval
     }
 
     func bindServiceEpoch(_ epoch: AudioServiceEpoch?) {
@@ -286,6 +364,77 @@ final class PrivateRouteService {
         started = true
         if periodicObservation { startMonitor() }
         else { systemOutputDidChange() }
+    }
+
+    func setDiscoveryActive(_ active: Bool) async {
+        guard !shutdownSignal.isShuttingDown else { return }
+        desiredDiscoveryActive = active
+        if !active { cancelDiscoveryWarmup() }
+        let syncTask: Task<Void, Never>
+        if let existing = discoverySyncTask {
+            syncTask = existing
+        } else {
+            let task = Task { [weak self, worker, shutdownSignal] in
+                await AudioServiceOperation.$lease.withValue(nil) { [weak self] in
+                    defer { self?.discoverySyncTask = nil }
+                    while let self, !shutdownSignal.isShuttingDown {
+                        let target = self.desiredDiscoveryActive
+                        guard target != self.appliedDiscoveryActive else { return }
+                        do {
+                            try await self.performWorker {
+                                await worker.setDiscoveryActive(target)
+                            }
+                        } catch is AudioServiceResetError {
+                            guard !shutdownSignal.isShuttingDown,
+                                  self.serviceEpoch?.capture().permit.isActive != false else { return }
+                            continue
+                        } catch {
+                            return
+                        }
+                        guard !shutdownSignal.isShuttingDown else { return }
+                        self.appliedDiscoveryActive = target
+                        guard self.desiredDiscoveryActive == target else { continue }
+                        if target {
+                            _ = await self.readAndPublish()
+                            guard !shutdownSignal.isShuttingDown, self.desiredDiscoveryActive else { continue }
+                            self.scheduleDiscoveryWarmup()
+                        } else {
+                            self.cancelDiscoveryWarmup()
+                            _ = await self.readAndPublish()
+                        }
+                    }
+                }
+            }
+            discoverySyncTask = task
+            syncTask = task
+        }
+        await syncTask.value
+    }
+
+    private func cancelDiscoveryWarmup() {
+        discoveryWarmupRevision &+= 1
+        discoveryWarmupTask?.cancel()
+        discoveryWarmupTask = nil
+    }
+
+    private func scheduleDiscoveryWarmup() {
+        cancelDiscoveryWarmup()
+        let revision = discoveryWarmupRevision
+        let currentGeneration = generation
+        discoveryWarmupTask = Task { [weak self, shutdownSignal, discoveryWarmupDelay] in
+            await AudioServiceOperation.$lease.withValue(nil) { [weak self] in
+                defer {
+                    if self?.discoveryWarmupRevision == revision {
+                        self?.discoveryWarmupTask = nil
+                    }
+                }
+                do { try await Task.sleep(for: discoveryWarmupDelay) } catch { return }
+                guard let self, !Task.isCancelled, !shutdownSignal.isShuttingDown,
+                      self.discoveryWarmupRevision == revision,
+                      self.generation == currentGeneration, self.desiredDiscoveryActive else { return }
+                _ = await self.readAndPublish()
+            }
+        }
     }
 
     func setPeriodicObservation(_ active: Bool) {
@@ -389,7 +538,7 @@ final class PrivateRouteService {
             }
             throw error
         }
-        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        let deadline = ContinuousClock.now.advanced(by: selectionReadbackTimeout)
         while ContinuousClock.now < deadline {
             try Task.checkCancellation()
             try AudioServiceOperation.lease?.check()
@@ -400,7 +549,7 @@ final class PrivateRouteService {
             try AudioServiceOperation.lease?.check()
             guard generation == currentGeneration else { throw CancellationError() }
             if next.routes.contains(where: { $0.identifier == identifier && $0.isSelected }) { return }
-            try await Task.sleep(for: .milliseconds(350))
+            try await Task.sleep(for: selectionReadbackInterval)
         }
         throw AudioServiceError.selectionUnconfirmed(String(localized: "audio.airplay_switch_timeout", defaultValue: "AirPlay switching timed out. The system did not confirm the target device."))
     }
@@ -441,7 +590,9 @@ final class PrivateRouteService {
         beginShutdown()
         if let shutdownTask { return try await shutdownTask.value }
         let runtime = runtimeTask
+        let discoverySync = discoverySyncTask
         let task = Task { [worker, shutdownSignal] in
+            await discoverySync?.value
             await runtime?.value
             await shutdownSignal.drainSubmissions()
             try await worker.stop()
@@ -501,6 +652,7 @@ final class PrivateRouteService {
         generation += 1
         monitor?.cancel()
         monitor = nil
+        cancelDiscoveryWarmup()
         runtimeTask?.cancel()
         needsRuntimeReconcile = false
         failedSelectionCleanupTask?.cancel()
@@ -526,8 +678,10 @@ final class PrivateRouteService {
     }
 
     private func publish(_ snapshot: PrivateRouteSnapshot) {
-        guard !shutdownSignal.isShuttingDown, latest != snapshot else { return }
+        guard !shutdownSignal.isShuttingDown else { return }
+        let changed = latest != snapshot
         latest = snapshot
+        guard changed else { return }
         onChange?()
     }
 }

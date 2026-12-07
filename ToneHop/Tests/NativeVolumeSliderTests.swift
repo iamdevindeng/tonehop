@@ -117,6 +117,100 @@ final class NativeVolumeSliderTests: XCTestCase {
         XCTAssertFalse(DeviceVolumeView.showsTrack(state: nil))
     }
 
+    func testUnchangedConfigureDoesNotRequestRedraw() {
+        let (window, slider) = controlInWindow()
+        defer { window.close() }
+        let view = NativeVolumeSlider(
+            value: 0.5, isEnabled: true, label: "Volume",
+            valueDescription: "50%", hint: "Adjust volume",
+            onValueChange: { _ in }, onEditingChanged: { _ in }
+        )
+        let beforeInitial = slider.redrawRequestCount
+        view.configure(slider)
+        XCTAssertGreaterThan(slider.redrawRequestCount, beforeInitial)
+        XCTAssertEqual(slider.doubleValue, 0.5, accuracy: 0.0001)
+
+        let afterInitial = slider.redrawRequestCount
+        view.configure(slider)
+        XCTAssertEqual(slider.redrawRequestCount, afterInitial,
+                       "Reconfiguring with unchanged values must not trigger a redundant redraw.")
+
+        let updated = NativeVolumeSlider(
+            value: 0.75, isEnabled: true, label: "Volume",
+            valueDescription: "75%", hint: "Adjust volume",
+            onValueChange: { _ in }, onEditingChanged: { _ in }
+        )
+        updated.configure(slider)
+        XCTAssertGreaterThan(slider.redrawRequestCount, afterInitial)
+        XCTAssertEqual(slider.doubleValue, 0.75, accuracy: 0.0001)
+    }
+
+    func testDeviceIconRenderingCachesSymbolAvailability() {
+        let valid = AudioDeviceIcon.systemSymbol("speaker.wave.2.fill")
+        let invalid = AudioDeviceIcon.systemSymbol("nonexistent-tonehop-cache-test-symbol")
+        XCTAssertEqual(DeviceIconRendering.symbolName(for: valid), "speaker.wave.2.fill")
+        XCTAssertEqual(DeviceIconRendering.symbolName(for: invalid), AudioDeviceIcon.fallback.symbolName)
+        let countAfterFirstLookup = DeviceIconRendering.cachedSymbolCount
+        XCTAssertGreaterThanOrEqual(countAfterFirstLookup, 2)
+        XCTAssertEqual(DeviceIconRendering.symbolName(for: valid), "speaker.wave.2.fill")
+        XCTAssertEqual(DeviceIconRendering.symbolName(for: invalid), AudioDeviceIcon.fallback.symbolName)
+        XCTAssertEqual(DeviceIconRendering.cachedSymbolCount, countAfterFirstLookup)
+    }
+
+    func testShortcutKeyDisplayCachesAndInvalidatesAndButtonSkipsUnchangedRedraws() throws {
+        ShortcutKeyDisplay.invalidateCache()
+        let before = ShortcutKeyDisplay.translationLookupCount
+        let first = ShortcutKeyDisplay.keyName(0)
+        XCTAssertEqual(ShortcutKeyDisplay.translationLookupCount, before + 1)
+        let second = ShortcutKeyDisplay.keyName(0)
+        XCTAssertEqual(first, second)
+        XCTAssertEqual(ShortcutKeyDisplay.translationLookupCount, before + 1,
+                       "Repeated key name lookups must hit the cache.")
+
+        ShortcutKeyDisplay.handleInputSourceChange()
+        XCTAssertEqual(ShortcutKeyDisplay.cachedKeyNameCount, 0)
+        _ = ShortcutKeyDisplay.keyName(0)
+        XCTAssertEqual(ShortcutKeyDisplay.translationLookupCount, before + 2,
+                       "Input source change must invalidate the cached key layout.")
+
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        defer { window.close() }
+        let button = ShortcutRecordingButton()
+        button.frame = NSRect(x: 20, y: 20, width: 150, height: 30)
+        window.contentView?.addSubview(button)
+        let beforeFirstShortcut = button.redrawRequestCount
+        button.shortcut = try DeviceShortcut(keyCode: 18, modifiers: [.control, .shift])
+        button.refreshTitle()
+        XCTAssertGreaterThan(button.redrawRequestCount, beforeFirstShortcut)
+        let renderCount = button.titleRefreshRenderCount
+        let redrawCount = button.redrawRequestCount
+
+        button.refreshTitle()
+        XCTAssertEqual(button.titleRefreshRenderCount, renderCount)
+        XCTAssertEqual(button.redrawRequestCount, redrawCount,
+                       "Unchanged shortcut button state must not trigger a redundant redraw.")
+
+        button.shortcut = try DeviceShortcut(keyCode: 19, modifiers: [.control, .shift])
+        button.refreshTitle()
+        XCTAssertEqual(button.titleRefreshRenderCount, renderCount + 1)
+        XCTAssertGreaterThan(button.redrawRequestCount, redrawCount)
+
+        // Hidden/offscreen buttons must still refresh immediately on input-source changes
+        // without waiting for viewWillDraw().
+        let hiddenButton = ShortcutRecordingButton()
+        hiddenButton.shortcut = try DeviceShortcut(keyCode: 18, modifiers: [.control, .shift])
+        hiddenButton.refreshTitle()
+        let hiddenBefore = hiddenButton.titleRefreshRenderCount
+        ShortcutKeyDisplay.handleInputSourceChange()
+        XCTAssertEqual(hiddenButton.titleRefreshRenderCount, hiddenBefore,
+                       "Unchanged key label stays deduplicated.")
+        hiddenButton.shortcut = try DeviceShortcut(keyCode: 20, modifiers: [.control, .shift])
+        ShortcutKeyDisplay.handleInputSourceChange()
+        XCTAssertEqual(hiddenButton.titleRefreshRenderCount, hiddenBefore + 1)
+    }
+
     private func controlInWindow() -> (NSWindow, VolumeSliderControl) {
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 240, height: 80),
                               styleMask: [.titled], backing: .buffered, defer: false)

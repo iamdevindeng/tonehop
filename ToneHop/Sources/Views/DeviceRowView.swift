@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Output, shortcut and volume controls have independent hit regions.
-struct DeviceRowView: View {
+struct DeviceRowView: View, Equatable {
     static let baseHeight: CGFloat = 65
     static let unavailableHintSpacing: CGFloat = 3
     static let issueHeight: CGFloat = 18
@@ -10,8 +10,20 @@ struct DeviceRowView: View {
     let device: AudioDevice
     let isCurrent: Bool
     let isSwitching: Bool
-    let select: () -> Void
-    var interactions: AudioInteractionCoordinator? = nil
+    let store: AudioStore
+    let interactions: AudioInteractionCoordinator?
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.device == rhs.device
+            && lhs.isCurrent == rhs.isCurrent
+            && lhs.isSwitching == rhs.isSwitching
+            && lhs.store === rhs.store
+            && lhs.interactions === rhs.interactions
+    }
+
+    private func selectDevice() {
+        store.select(device)
+    }
 
     private var shortcutIssue: String? {
         guard let target = device.shortcutTarget else { return nil }
@@ -23,7 +35,7 @@ struct DeviceRowView: View {
             HStack(alignment: .center, spacing: 12) {
                 AudioDeviceIconView(device: device, isCurrent: isCurrent)
                     .overlay {
-                        Button(action: select) { Color.clear.contentShape(Circle()) }
+                        Button(action: selectDevice) { Color.clear.contentShape(Circle()) }
                             .buttonStyle(.plain)
                             .disabled(isSwitching || !device.isAvailable)
                             .accessibilityHidden(true)
@@ -87,7 +99,7 @@ struct DeviceRowView: View {
 
     private var controls: some View {
         HStack(spacing: 10) {
-            Button(action: select) {
+            Button(action: selectDevice) {
                 HStack(spacing: 0) {
                     Text(device.name)
                         .font(.system(size: 14, weight: .medium))

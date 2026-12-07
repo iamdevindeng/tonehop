@@ -269,13 +269,16 @@ final class ShortcutStore {
 
     func updateDevices(_ devices: [AudioDevice], discovery: AudioDiscoveryInventory = .unconfirmed) {
         guard lifecycle != .closed else { return }
-        self.devices = devices
-        self.discovery = discovery
+        let devicesChanged = self.devices != devices
+        if devicesChanged { self.devices = devices }
+        if self.discovery != discovery { self.discovery = discovery }
         // Discovery changes neither registration ownership nor audio output.
-        saveRenamedDevicesIfNeeded()
-        if case let .recording(recording) = editing,
-           devices.filter({ $0.shortcutTarget == recording.target }).count != 1 {
-            cancelRecording()
+        if devicesChanged {
+            saveRenamedDevicesIfNeeded()
+            if case let .recording(recording) = editing,
+               devices.filter({ $0.shortcutTarget == recording.target }).count != 1 {
+                cancelRecording()
+            }
         }
     }
 
@@ -610,8 +613,8 @@ final class ShortcutStore {
               suspensions.isEmpty, case .idle = editing else { return }
         let next = renamedBindings(bindings)
         guard next != bindings else {
-            failedNameDocument = nil
-            nameSaveFailure = nil
+            if failedNameDocument != nil { failedNameDocument = nil }
+            if nameSaveFailure != nil { nameSaveFailure = nil }
             return
         }
         // A repeated directory notification is not a request to retry failed

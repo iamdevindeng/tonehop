@@ -27,9 +27,9 @@ struct ShortcutRecorderView: NSViewRepresentable {
         button.recording = store.isRecording(target: target)
         button.rowIssue = store.rowIssue(for: target)
         button.draftLabel = store.rowDraftLabel(for: target)
-        button.isEnabled = store.canRecord(target: target)
-        button.setAccessibilityLabel(String(localized: "ui.shortcut.label", defaultValue: "Shortcut for \(deviceName)"))
-        button.setAccessibilityHelp(String(localized: "ui.shortcut.help", defaultValue: "Click to record a shortcut with Command or Control. Backspace clears it; Escape cancels."))
+        let canRecord = store.canRecord(target: target)
+        if button.isEnabled != canRecord { button.isEnabled = canRecord }
+        button.updateAccessibilityIfNeeded(deviceName: deviceName)
         button.onBegin = { store.beginRecording(target: target, deviceName: deviceName) }
         button.onCancel = { if store.isRecording(target: target) { store.cancelRecording() } }
         // Accepted input ends key capture; the Store disables editing and shows
@@ -62,8 +62,26 @@ final class ShortcutRecordingButton: NSButton {
     var onKey: ((DeviceShortcut) -> Bool)?
     var onError: (((any Error)) -> Void)?
     var onClear: (() -> Bool)?
+    private struct VisualState: Equatable {
+        let title: String
+        let toolTip: String
+        let accessibilityValue: String
+        let isEnabled: Bool
+        let recording: Bool
+        let hasIssue: Bool
+    }
     private var inputMonitor: Any?
-    private var inputSourceObserver: NSObjectProtocol?
+    private var lastVisualState: VisualState?
+    private var lastAccessibilityDeviceName: String?
+    #if DEBUG
+    private(set) var titleRefreshRenderCount = 0
+    private(set) var redrawRequestCount = 0
+
+    override func setNeedsDisplay(_ invalidRect: NSRect) {
+        if !invalidRect.isEmpty { redrawRequestCount += 1 }
+        super.setNeedsDisplay(invalidRect)
+    }
+    #endif
 
     init() {
         super.init(frame: .zero)
@@ -75,13 +93,15 @@ final class ShortcutRecordingButton: NSButton {
         setButtonType(.momentaryPushIn)
         target = self
         action = #selector(beginSession)
-        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
-            forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
-            object: nil, queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshTitle() }
-        }
+        ShortcutKeyDisplay.registerInputSourceObserver(for: self)
         refreshTitle()
+    }
+
+    func updateAccessibilityIfNeeded(deviceName: String) {
+        guard lastAccessibilityDeviceName != deviceName else { return }
+        lastAccessibilityDeviceName = deviceName
+        setAccessibilityLabel(String(localized: "ui.shortcut.label", defaultValue: "Shortcut for \(deviceName)"))
+        setAccessibilityHelp(String(localized: "ui.shortcut.help", defaultValue: "Click to record a shortcut with Command or Control. Backspace clears it; Escape cancels."))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
@@ -184,22 +204,43 @@ final class ShortcutRecordingButton: NSButton {
     func refreshTitle() {
         // Store cancellation can arrive through popover/exit before the next key.
         if !recording, let inputMonitor { NSEvent.removeMonitor(inputMonitor); self.inputMonitor = nil }
-        title = recording ? (draftLabel ?? String(localized: "ui.shortcut.record", defaultValue: "Record…")) : shortcut.map(ShortcutKeyDisplay.label) ?? String(localized: "ui.shortcut.unset", defaultValue: "Not Set")
-        image = nil
+        let nextTitle = recording
+            ? (draftLabel ?? String(localized: "ui.shortcut.record", defaultValue: "Record…"))
+            : shortcut.map(ShortcutKeyDisplay.label) ?? String(localized: "ui.shortcut.unset", defaultValue: "Not Set")
+        let nextToolTip: String
+        let nextAccessibilityValue: String
         if let issue = rowIssue ?? registrationFailure {
-            toolTip = "\(title)：\(issue)"
-            setAccessibilityValue("\(title)，\(issue)")
+            nextToolTip = "\(nextTitle)：\(issue)"
+            nextAccessibilityValue = "\(nextTitle)，\(issue)"
         } else {
-            toolTip = recording ? String(localized: "ui.shortcut.record_help", defaultValue: "Command or Control + a regular or function key; ⌫ clears, Esc cancels") : title
-            setAccessibilityValue(title)
+            nextToolTip = recording
+                ? String(localized: "ui.shortcut.record_help", defaultValue: "Command or Control + a regular or function key; ⌫ clears, Esc cancels")
+                : nextTitle
+            nextAccessibilityValue = nextTitle
         }
+        let nextState = VisualState(
+            title: nextTitle,
+            toolTip: nextToolTip,
+            accessibilityValue: nextAccessibilityValue,
+            isEnabled: isEnabled,
+            recording: recording,
+            hasIssue: rowIssue != nil
+        )
+        guard nextState != lastVisualState else { return }
+        lastVisualState = nextState
+        #if DEBUG
+        titleRefreshRenderCount += 1
+        #endif
+        title = nextTitle
+        image = nil
+        toolTip = nextToolTip
+        setAccessibilityValue(nextAccessibilityValue)
         needsDisplay = true
     }
 
     isolated deinit {
         if recording { onCancel?() }
         if let inputMonitor { NSEvent.removeMonitor(inputMonitor) }
-        if let inputSourceObserver { DistributedNotificationCenter.default().removeObserver(inputSourceObserver) }
     }
 }
 
@@ -236,10 +277,56 @@ extension DeviceShortcut {
 
 @MainActor
 enum ShortcutKeyDisplay {
+    private static var keyNameCache: [UInt16: String] = [:]
+    private static var inputSourceObserver: NSObjectProtocol?
+    private static let observedButtons = NSHashTable<ShortcutRecordingButton>.weakObjects()
+    #if DEBUG
+    private(set) static var translationLookupCount = 0
+
+    static var cachedKeyNameCount: Int { keyNameCache.count }
+
+    static func invalidateCache() {
+        keyNameCache.removeAll(keepingCapacity: true)
+    }
+    #endif
+
+    static func registerInputSourceObserver(for button: ShortcutRecordingButton) {
+        ensureInputSourceObserver()
+        observedButtons.add(button)
+    }
+
+    private static func ensureInputSourceObserver() {
+        guard inputSourceObserver == nil else { return }
+        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil, queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { handleInputSourceChange() }
+        }
+    }
+
+    static func handleInputSourceChange() {
+        keyNameCache.removeAll(keepingCapacity: true)
+        for button in observedButtons.allObjects {
+            button.refreshTitle()
+        }
+    }
+
     static func label(_ shortcut: DeviceShortcut) -> String { shortcut.modifiers.symbols + keyName(shortcut.keyCode) }
 
     static func keyName(_ keyCode: UInt16) -> String {
         if let special = specialNames[keyCode] { return special }
+        ensureInputSourceObserver()
+        if let cached = keyNameCache[keyCode] { return cached }
+        #if DEBUG
+        translationLookupCount += 1
+        #endif
+        let resolved = translateKeyName(keyCode)
+        keyNameCache[keyCode] = resolved
+        return resolved
+    }
+
+    private static func translateKeyName(_ keyCode: UInt16) -> String {
         guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
               let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else {
             return "Key \(keyCode)"

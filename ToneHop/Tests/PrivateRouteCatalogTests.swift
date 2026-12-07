@@ -259,6 +259,33 @@ final class PrivateRouteCatalogTests: XCTestCase {
         XCTAssertEqual(RetainedRouteFailure(NSError(domain: THRetainedAudioErrorDomain, code: -16727)), .failed)
     }
 
+    func testPausedDiscoveryPreservesCachedIconForSelectedReceiverWithoutGrantingCapability() {
+        let homePodIcon = AudioDeviceIcon.systemSymbol("homepodmini.fill", modelIdentifier: "AudioAccessory5,1")
+        let selected = PrivateRouteSnapshotAdapter.systemSelection(selectedSnapshot())
+        let retained = PrivateRouteSnapshotAdapter.retainedSystemRoute(["sessionReadSucceeded": true])
+
+        let paused = PrivateRouteCatalog.merge(av: .paused, endpoints: .paused,
+            selection: selected, retained: retained,
+            cachedIcons: [receiver: homePodIcon, "unlisted-receiver": homePodIcon])
+        XCTAssertNil(paused.warning)
+        XCTAssertFalse(paused.discovery.isComplete)
+        XCTAssertEqual(paused.routes.map(\.identifier), [receiver], "Cached icons must never invent a route row.")
+        XCTAssertEqual(paused.routes.first?.icon, homePodIcon)
+        XCTAssertEqual(paused.routes.first?.isSelected, true)
+        XCTAssertEqual(paused.routes.first?.canSelect, false, "Cached icon must never grant selection capability.")
+        XCTAssertEqual(paused.selectedVolumeAssociation, .init(identifier: receiver, uid: "selected-stream"))
+        XCTAssertEqual(paused.confirmedShortcutIdentifiers, [receiver])
+        XCTAssertEqual(paused.discovery.presence(of: "unlisted-receiver"), .unconfirmed)
+
+        let activeWithoutIcon = PrivateRouteCatalog.merge(
+            av: PrivateRouteSnapshotAdapter.avDiscovery(["routes": []]),
+            endpoints: PrivateRouteSnapshotAdapter.endpointDiscovery(["endpoints": [], "incompleteDeviceCount": 0]),
+            selection: selected, retained: retained,
+            cachedIcons: [receiver: homePodIcon])
+        XCTAssertEqual(activeWithoutIcon.routes.first?.icon, .fallback,
+            "Active discovery must use fresh icon evidence rather than reusing the paused cache.")
+    }
+
     private func merge(av: [String: Any] = [:], endpoints: [String: Any] = [:],
                        selection: [String: Any] = ["selection": NSNull(), "isUnselectedConfirmed": true],
                        retained: [String: Any] = [:]) -> PrivateRouteSnapshot {

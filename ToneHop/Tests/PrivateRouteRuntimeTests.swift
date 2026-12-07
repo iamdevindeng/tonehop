@@ -351,7 +351,7 @@ final class PrivateRouteRuntimeTests: XCTestCase {
         service.setPeriodicObservation(false)
         service.start()
         await waitUntil { service.snapshot().diagnostics == "complete:1" }
-        try await Task.sleep(for: .seconds(10))
+        try await Task.sleep(for: .milliseconds(250))
         let idle = await worker.state()
         XCTAssertEqual(idle.attempts, 1)
         XCTAssertEqual(idle.reads, 1)
@@ -422,6 +422,135 @@ final class PrivateRouteRuntimeTests: XCTestCase {
         try await service.shutdown()
     }
 
+    func testDiscoveryActivationRunsImmediateAndWarmupReadAndPauseCancelsWarmup() async throws {
+        let signal = AudioShutdownSignal()
+        let worker = RuntimeRouteWorker(signal: signal)
+        let service = PrivateRouteService(worker: worker, shutdownSignal: signal,
+                                          discoveryWarmupDelay: .milliseconds(30))
+        await service.setDiscoveryActive(true)
+        let afterActivate = await worker.state()
+        XCTAssertEqual(afterActivate.discoveryStates, [true])
+        XCTAssertEqual(afterActivate.reads, 1)
+
+        await waitUntil { service.snapshot().diagnostics == "unreconciled" }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(1))
+        while (await worker.state()).reads < 2, .now < deadline {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let afterWarmup = await worker.state()
+        XCTAssertEqual(afterWarmup.reads, 2, "Activation should perform one immediate read and one warmup follow-up read.")
+
+        await service.setDiscoveryActive(false)
+        let afterPause = await worker.state()
+        XCTAssertEqual(afterPause.discoveryStates, [true, false])
+        XCTAssertEqual(afterPause.reads, 3, "Pausing should publish a paused-mode snapshot.")
+        try await Task.sleep(for: .milliseconds(60))
+        let settled = await worker.state()
+        XCTAssertEqual(settled.reads, 3, "Paused state must not run further warmup reads.")
+        try await service.shutdown()
+    }
+
+    func testRapidDiscoveryTogglesConvergeInOrderWithoutLeakingWarmup() async throws {
+        let signal = AudioShutdownSignal()
+        let activationEntered = XCTestExpectation(description: "first discovery activation entered worker")
+        let worker = RuntimeRouteWorker(signal: signal, suspendFirstDiscovery: true, onDiscovery: { call in
+            if call == 1 { activationEntered.fulfill() }
+        })
+        let service = PrivateRouteService(worker: worker, shutdownSignal: signal,
+                                          discoveryWarmupDelay: .milliseconds(40))
+        let first = Task { await service.setDiscoveryActive(true) }
+        let entered = await XCTWaiter.fulfillment(of: [activationEntered], timeout: 2)
+        XCTAssertEqual(entered, .completed)
+        let secondQueued = XCTestExpectation(description: "pause request entered MainActor before release")
+        let second = Task {
+            secondQueued.fulfill()
+            await service.setDiscoveryActive(false)
+        }
+        let queued = await XCTWaiter.fulfillment(of: [secondQueued], timeout: 2)
+        XCTAssertEqual(queued, .completed)
+        await worker.releaseFirstDiscovery()
+        await first.value
+        await second.value
+        let state = await worker.state()
+        XCTAssertEqual(state.discoveryStates, [true, false],
+            "Mid-flight reversal must transition cleanly from true to false in order.")
+        XCTAssertEqual(state.reads, 1,
+            "Superseded activation must skip its read/warmup and publish only the final paused snapshot.")
+        try await Task.sleep(for: .milliseconds(100))
+        let afterWait = await worker.state()
+        XCTAssertEqual(afterWait.reads, 1, "Cancelled warmup must not fire after rapid pause.")
+        try await service.shutdown()
+    }
+
+    func testServiceResetDuringDiscoverySyncRecoversWithFreshEpochAndClosedEpochExitsCleanly() async throws {
+        let epoch = AudioServiceEpoch()
+        let signal = AudioShutdownSignal()
+        let worker = RuntimeRouteWorker(signal: signal)
+        let service = PrivateRouteService(worker: worker, shutdownSignal: signal,
+                                          discoveryWarmupDelay: .seconds(10))
+        service.bindServiceEpoch(epoch)
+        let staleLease = epoch.capture()
+        XCTAssertNotNil(epoch.reset(ifCurrent: staleLease.id))
+
+        await AudioServiceOperation.$lease.withValue(staleLease) {
+            await service.setDiscoveryActive(true)
+        }
+        let activated = await worker.state()
+        XCTAssertEqual(activated.discoveryStates, [true],
+            "Discovery sync must clear inherited stale leases instead of spinning on AudioServiceResetError.")
+
+        epoch.close()
+        await service.setDiscoveryActive(false)
+        let afterClosedEpoch = await worker.state()
+        XCTAssertEqual(afterClosedEpoch.discoveryStates, [true],
+            "A closed service epoch must exit cleanly rather than looping.")
+        try await service.shutdown()
+    }
+
+    func testRapidReopenCancelsOldWarmupWithoutClearingNewWarmupTask() async throws {
+        let signal = AudioShutdownSignal()
+        let worker = RuntimeRouteWorker(signal: signal)
+        let service = PrivateRouteService(worker: worker, shutdownSignal: signal,
+                                          discoveryWarmupDelay: .milliseconds(40))
+        await service.setDiscoveryActive(true)
+        await service.setDiscoveryActive(false)
+        await service.setDiscoveryActive(true)
+        await service.setDiscoveryActive(false)
+        let readsAtPause = (await worker.state()).reads
+        try await Task.sleep(for: .milliseconds(100))
+        let afterWait = await worker.state()
+        XCTAssertEqual(afterWait.reads, readsAtPause,
+            "An earlier cancelled warmup defer must never prevent cancelling a newer warmup task.")
+        try await service.shutdown()
+    }
+
+    func testDiagnosticsOnlyChangeDoesNotFireOnChangeButUpdatesSnapshotDiagnostics() async throws {
+        let first = PrivateRouteSnapshot(routes: [], warning: nil, diagnostics: "tick=1")
+        let second = PrivateRouteSnapshot(routes: [], warning: nil, diagnostics: "tick=2")
+        XCTAssertEqual(first, second, "Snapshot equality must ignore diagnostic text drift.")
+
+        let signal = AudioShutdownSignal()
+        let worker = DiagnosticsOnlyRouteWorker()
+        let service = PrivateRouteService(worker: worker, shutdownSignal: signal)
+        var notifications = 0
+        service.onChange = { notifications += 1 }
+
+        _ = await service.freshSnapshot()
+        XCTAssertEqual(notifications, 1, "Initial state transition from awaiting-first-sample publishes once.")
+        XCTAssertEqual(service.snapshot().diagnostics, "diag:1")
+
+        _ = await service.freshSnapshot()
+        XCTAssertEqual(notifications, 1, "Diagnostics-only changes must not trigger onChange.")
+        XCTAssertEqual(service.snapshot().diagnostics, "diag:2",
+                       "Latest diagnostics must still be readable via snapshot().")
+
+        await worker.setWarning("partial")
+        _ = await service.freshSnapshot()
+        XCTAssertEqual(notifications, 2, "Real state changes must still fire onChange.")
+        XCTAssertEqual(service.snapshot().warning, "partial")
+        try await service.shutdown()
+    }
+
     private func waitUntil(_ condition: () -> Bool, file: StaticString = #filePath, line: UInt = #line) async {
         let deadline = ContinuousClock.now.advanced(by: .seconds(2))
         while !condition(), .now < deadline { try? await Task.sleep(for: .milliseconds(1)) }
@@ -440,6 +569,7 @@ private actor RuntimeRouteWorker: PrivateRouteWorking {
         var explicitLeaveCalls = 0
         var failedSelectionCalls = 0
         var stops = 0
+        var discoveryStates: [Bool] = []
         var events: [String] = []
     }
 
@@ -448,11 +578,14 @@ private actor RuntimeRouteWorker: PrivateRouteWorking {
     private let warning: String?
     private let suspendFirstAttempt: Bool
     private let suspendFirstRead: Bool
+    private let suspendFirstDiscovery: Bool
     private let onRead: @Sendable (Int) -> Void
     private let onReadReturned: @Sendable (Int) -> Void
     private let onAttempt: @Sendable (Int) -> Void
+    private let onDiscovery: @Sendable (Int) -> Void
     private var suspended: CheckedContinuation<Void, Never>?
     private var suspendedRead: CheckedContinuation<Void, Never>?
+    private var suspendedDiscovery: CheckedContinuation<Void, Never>?
     private var activeAttempts = 0
     private var diagnostics = "unreconciled"
     private var recorded = State()
@@ -460,18 +593,22 @@ private actor RuntimeRouteWorker: PrivateRouteWorking {
     init(signal: AudioShutdownSignal, outcomes: [Outcome] = [.complete],
          warning: String? = nil,
          suspendFirstAttempt: Bool = false, suspendFirstRead: Bool = false,
+         suspendFirstDiscovery: Bool = false,
          onRead: @escaping @Sendable (Int) -> Void = { _ in },
          onReadReturned: @escaping @Sendable (Int) -> Void = { _ in },
-         onAttempt: @escaping @Sendable (Int) -> Void = { _ in }) {
+         onAttempt: @escaping @Sendable (Int) -> Void = { _ in },
+         onDiscovery: @escaping @Sendable (Int) -> Void = { _ in }) {
         precondition(!outcomes.isEmpty)
         self.signal = signal
         self.outcomes = outcomes
         self.warning = warning
         self.suspendFirstAttempt = suspendFirstAttempt
         self.suspendFirstRead = suspendFirstRead
+        self.suspendFirstDiscovery = suspendFirstDiscovery
         self.onRead = onRead
         self.onReadReturned = onReadReturned
         self.onAttempt = onAttempt
+        self.onDiscovery = onDiscovery
     }
 
     func read() async -> PrivateRouteSnapshot {
@@ -480,7 +617,9 @@ private actor RuntimeRouteWorker: PrivateRouteWorking {
         recorded.events.append("read")
         // Capture at read entry so an intentionally delayed response retains
         // the older state even if another actor job reconciles in the meantime.
-        let snapshot = PrivateRouteSnapshot(routes: [], warning: warning, diagnostics: diagnostics)
+        let route = PrivateAudioRoute(identifier: diagnostics, name: diagnostics, uid: nil,
+                                      isSelected: false, canSelect: false, transport: "airplay")
+        let snapshot = PrivateRouteSnapshot(routes: [route], warning: warning, diagnostics: diagnostics)
         onRead(read)
         if suspendFirstRead, read == 1 {
             await withCheckedContinuation { suspendedRead = $0 }
@@ -513,11 +652,26 @@ private actor RuntimeRouteWorker: PrivateRouteWorking {
         }
     }
 
+    func setDiscoveryActive(_ active: Bool) async {
+        recorded.discoveryStates.append(active)
+        let call = recorded.discoveryStates.count
+        recorded.events.append("discovery:\(active)")
+        onDiscovery(call)
+        if suspendFirstDiscovery, call == 1 {
+            await withCheckedContinuation { suspendedDiscovery = $0 }
+        }
+    }
     func submit(identifier: String) { recorded.submissions += 1 }
     func prepareToLeave() { recorded.explicitLeaveCalls += 1 }
     func completedLeave() { recorded.explicitLeaveCalls += 1 }
     func finishFailedSelection() { recorded.failedSelectionCalls += 1 }
     func stop() { recorded.stops += 1 }
+
+    func releaseFirstDiscovery() {
+        let pending = suspendedDiscovery
+        suspendedDiscovery = nil
+        pending?.resume()
+    }
 
     func releaseFirstAttempt() {
         let pending = suspended
@@ -537,4 +691,24 @@ private actor RuntimeRouteWorker: PrivateRouteWorking {
         NSError(domain: "dev.dengziyi.ToneHop.RetainedSystemAudio", code: code,
                 userInfo: [NSLocalizedDescriptionKey: "Injected runtime reconciliation \(code)"])
     }
+}
+
+private actor DiagnosticsOnlyRouteWorker: PrivateRouteWorking {
+    private var count = 0
+    private var warning: String?
+    private let health = PrivateRouteSourceHealth(avDiscovery: .paused, endpointDiscovery: .paused,
+                                                  systemSelection: .succeeded, retainedRoute: .succeeded)
+
+    func setWarning(_ warning: String?) { self.warning = warning }
+
+    func read() async -> PrivateRouteSnapshot {
+        count += 1
+        return PrivateRouteSnapshot(routes: [], warning: warning, diagnostics: "diag:\(count)",
+                                    sourceHealth: health)
+    }
+    func submit(identifier: String) {}
+    func prepareToLeave() {}
+    func completedLeave() {}
+    func finishFailedSelection() {}
+    func stop() {}
 }

@@ -247,6 +247,19 @@ final class CoreAudioVolumeTests: XCTestCase {
         XCTAssertTrue(io.mutations.isEmpty)
     }
 
+    func testQuantizedInspectValidatesMappingOncePerInspection() async throws {
+        let io = quantizedIO()
+        let service = CoreAudioService(volumeIO: io)
+        let target = target()
+        let expectation = try await service.prepareWriteExpectation(0.44, for: target, expectedObject: 41)
+        let before = io.conversionReads
+
+        _ = try await service.inspectVolume(for: target, expectation: expectation)
+
+        XCTAssertEqual(io.conversionReads - before, 5,
+                       "Validation rechecks live conversion once (5 reads) instead of repeating 4x per inspection.")
+    }
+
     func testMappingRevokedAfterVolumeWriteStopsBeforeAnyUnmute() async {
         let io = quantizedIO()
         io.configure { $0.mutes[0] = .init(value: 1, writable: true); $0.removeConversionsAfterScalarWrite = true }
@@ -411,7 +424,7 @@ final class CoreAudioVolumeTests: XCTestCase {
             $0.muteWriteDelayReads = 3
         }
 
-        let result = try await CoreAudioService(volumeIO: io).setVolume(0.5, for: target(), permit: AudioMutationPermit())
+        let result = try await CoreAudioService(volumeIO: io, volumeTransactionTimeout: .milliseconds(80), volumeTransactionInterval: .milliseconds(10)).setVolume(0.5, for: target(), permit: AudioMutationPermit())
 
         XCTAssertNil(result.issue)
         XCTAssertEqual(result.snapshot.value, 0.5)
@@ -437,7 +450,7 @@ final class CoreAudioVolumeTests: XCTestCase {
             $0.muteWriteStatus[0] = -906
             $0.applyFailedMuteWrite = true
         }
-        let service = CoreAudioService(volumeIO: io)
+        let service = CoreAudioService(volumeIO: io, volumeTransactionTimeout: .milliseconds(80), volumeTransactionInterval: .milliseconds(10))
         let target = target()
         do {
             let result = try await service.setVolume(0.5, for: target, permit: AudioMutationPermit())
@@ -459,7 +472,7 @@ final class CoreAudioVolumeTests: XCTestCase {
             $0.muteErrorsAfterWrite[0] = .readFailed(-907)
         }
 
-        let result = try await CoreAudioService(volumeIO: io).setVolume(0.5, for: target(), permit: AudioMutationPermit())
+        let result = try await CoreAudioService(volumeIO: io, volumeTransactionTimeout: .milliseconds(80), volumeTransactionInterval: .milliseconds(10)).setVolume(0.5, for: target(), permit: AudioMutationPermit())
 
         XCTAssertNotNil(result.issue)
         XCTAssertEqual(result.snapshot.mute, .unknown)
@@ -474,7 +487,7 @@ final class CoreAudioVolumeTests: XCTestCase {
             $0.ignoredScalarWriteNumbers = [1, 2]
         }
 
-        let result = try await CoreAudioService(volumeIO: io).setVolume(0.5, for: target(), permit: AudioMutationPermit())
+        let result = try await CoreAudioService(volumeIO: io, volumeTransactionTimeout: .milliseconds(80), volumeTransactionInterval: .milliseconds(10)).setVolume(0.5, for: target(), permit: AudioMutationPermit())
 
         XCTAssertEqual(result.issue, .unmutedVolumeUnconfirmed)
         XCTAssertEqual(result.snapshot.value, 0)
@@ -495,7 +508,7 @@ final class CoreAudioVolumeTests: XCTestCase {
             $0.cancelPermitAfterMuteWrite = permit
         }
         do {
-            _ = try await CoreAudioService(volumeIO: io).setVolume(0.5, for: target(), permit: permit)
+            _ = try await CoreAudioService(volumeIO: io, volumeTransactionTimeout: .milliseconds(80), volumeTransactionInterval: .milliseconds(10)).setVolume(0.5, for: target(), permit: permit)
             XCTFail("The fallback and rewrite must share the original, now-cancelled permit.")
         } catch is CancellationError {
             // The already-admitted unmute may finish; the subsequent volume cannot enter.
@@ -604,7 +617,7 @@ final class CoreAudioVolumeTests: XCTestCase {
             ]
         }
 
-        let result = try await CoreAudioService(volumeIO: io).setVolume(0.5, for: target(), permit: AudioMutationPermit())
+        let result = try await CoreAudioService(volumeIO: io, volumeTransactionTimeout: .milliseconds(80), volumeTransactionInterval: .milliseconds(10)).setVolume(0.5, for: target(), permit: AudioMutationPermit())
 
         XCTAssertNil(result.issue)
         XCTAssertEqual(result.snapshot.mute, .unmuted)

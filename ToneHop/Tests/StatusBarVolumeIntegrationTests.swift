@@ -196,6 +196,35 @@ final class StatusBarVolumeIntegrationTests: XCTestCase {
         assertReadOnly(fixture)
     }
 
+    func testUnchangedRefreshAndVolumeDraftDoNotRedrawStatusBarImage() async throws {
+        let fixture = StatusVolumeFixture()
+        defer { fixture.stop() }
+        let button = try XCTUnwrap(fixture.item.button)
+        await start(fixture, button: button)
+        let renderCount = fixture.controller.statusImageRenderCount
+        let initialImage = try XCTUnwrap(button.image)
+
+        fixture.provider.signalChange()
+        fixture.hardware.signalChange()
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(fixture.controller.statusImageRenderCount, renderCount,
+                       "Unchanged provider/hardware refreshes must not redraw the status bar image.")
+        XCTAssertTrue(button.image === initialImage)
+
+        let speakerID = "hal:\(StatusVolumeHardware.speakerUID)"
+        fixture.provider.holdWrites = true
+        fixture.volume.beginEditing(speakerID)
+        fixture.volume.setVolume(0.45, for: speakerID)
+        fixture.volume.setVolume(0.55, for: speakerID)
+        fixture.volume.setVolume(0.65, for: speakerID)
+        try await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(fixture.controller.statusImageRenderCount, renderCount,
+                       "Slider draft changes must not redraw the status bar image while snapshot is unchanged.")
+        XCTAssertTrue(button.image === initialImage)
+        fixture.volume.pause()
+        try await fixture.shutdown()
+    }
+
     private func start(_ fixture: StatusVolumeFixture, button: NSStatusBarButton) async {
         fixture.interactions.start()
         fixture.audio.start()
@@ -340,12 +369,14 @@ private final class StatusVolumeProvider: AudioVolumeProviding {
 
     var readings: [String: Reading] = [StatusVolumeHardware.speakerUID: .init(value: 0.35)]
     var heldUIDs = Set<String>()
+    var holdWrites = false
     var resolvedDeviceIDs: [String] = []
     private(set) var readTargets: [AudioVolumeTarget] = []
     private(set) var writeTargets: [AudioVolumeTarget] = []
     private(set) var onChange: (@Sendable () -> Void)?
     private(set) var stopObservationCount = 0
     private var pending: [String: (AudioVolumeTarget, CheckedContinuation<AudioVolumeSnapshot, any Error>)] = [:]
+    private var pendingWrites: [UUID: CheckedContinuation<AudioVolumeWriteResult, any Error>] = [:]
 
     func readVolume(for target: AudioVolumeTarget) async throws -> AudioVolumeSnapshot {
         readTargets.append(target)
@@ -359,6 +390,20 @@ private final class StatusVolumeProvider: AudioVolumeProviding {
     func setVolume(_ value: Float, for target: AudioVolumeTarget,
                    permit: AudioMutationPermit) async throws -> AudioVolumeWriteResult {
         writeTargets.append(target)
+        if holdWrites {
+            let id = UUID()
+            return try await withTaskCancellationHandler {
+                try await withCheckedThrowingContinuation { continuation in
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                    } else {
+                        pendingWrites[id] = continuation
+                    }
+                }
+            } onCancel: {
+                Task { @MainActor in self.cancelPendingWrite(id) }
+            }
+        }
         XCTFail("Menu bar presentation must never write system volume.")
         throw AudioVolumeIssue.unsupported
     }
@@ -382,11 +427,18 @@ private final class StatusVolumeProvider: AudioVolumeProviding {
         continuation.resume(returning: reading.snapshot(for: target))
     }
 
+    private func cancelPendingWrite(_ id: UUID) {
+        pendingWrites.removeValue(forKey: id)?.resume(throwing: CancellationError())
+    }
+
     func releaseAllReads() {
         heldUIDs.removeAll()
         let continuations = pending.values.map(\.1)
         pending.removeAll()
         continuations.forEach { $0.resume(throwing: CancellationError()) }
+        let writes = pendingWrites.values
+        pendingWrites.removeAll()
+        writes.forEach { $0.resume(throwing: CancellationError()) }
     }
 }
 

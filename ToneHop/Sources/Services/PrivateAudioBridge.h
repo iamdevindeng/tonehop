@@ -13,9 +13,13 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 - (BOOL)startWithError:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(start());
+/// Lowers discovery mode to 0 while keeping the scoped session and systemContext cache
+/// for subsequent start() calls. Idempotent if never started, already paused, or stopped.
+- (void)pause;
 - (nullable NSDictionary<NSString *, id> *)snapshotWithError:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(snapshot());
 /// Submits a request only. The caller must confirm the system context's device ID.
 - (BOOL)selectIdentifier:(NSString *)identifier isCancelled:(BOOL (^)(void))isCancelled performIfRunning:(BOOL (^)(void (^operation)(void)))performIfRunning error:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(select(identifier:isCancelled:performIfRunning:));
+/// Permanent shutdown. Lowers an active session to mode 0 and releases all references.
 - (void)stop;
 @end
 

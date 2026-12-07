@@ -42,6 +42,8 @@ enum DiagnosticsRunner {
     }
 
     static func run(store: AudioStore, outputURL: URL) async {
+        store.setDiagnosticsDiscoveryActive(true)
+        defer { store.setDiagnosticsDiscoveryActive(false) }
         store.start()
         var samples: [[String: Any]] = []
         // Include steady-state samples beyond initial discovery; an initial

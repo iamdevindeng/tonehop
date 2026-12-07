@@ -19,25 +19,23 @@ typedef struct OpaqueFigRoutingContext *THFigRoutingContextRef;
 static NSError *THPrivateError(NSInteger code, NSString *message) {
     return [NSError errorWithDomain:THPrivateAudioErrorDomain code:code userInfo:@{NSLocalizedDescriptionKey: message}];
 }
-static BOOL THMatches(id target, NSString *name, const char *encoding) {
-    if (!target) return NO;
-    Method method = class_getInstanceMethod(object_getClass(target), NSSelectorFromString(name));
-    return method && strcmp(method_getTypeEncoding(method), encoding) == 0;
+static BOOL THMatches(id target, SEL selector, const char *encoding) {
+    return THRuntimeTargetMatchesSelector(target, selector, encoding);
 }
-static id THObject(id target, NSString *name) {
-    if (!THMatches(target, name, "@16@0:8")) return nil;
-    return ((id (*)(id, SEL))objc_msgSend)(target, NSSelectorFromString(name));
+static id THObject(id target, SEL selector) {
+    if (!THMatches(target, selector, "@16@0:8")) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)(target, selector);
 }
-static NSString *THString(id target, NSString *name) {
-    id result = THObject(target, name);
+static NSString *THString(id target, SEL selector) {
+    id result = THObject(target, selector);
     return [result isKindOfClass:NSString.class] && [result length] ? result : nil;
 }
-static BOOL THBool(id target, NSString *name, BOOL fallback) {
-    if (!THMatches(target, name, "B16@0:8")) return fallback;
-    return ((BOOL (*)(id, SEL))objc_msgSend)(target, NSSelectorFromString(name));
+static BOOL THBool(id target, SEL selector, BOOL fallback) {
+    if (!THMatches(target, selector, "B16@0:8")) return fallback;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(target, selector);
 }
 static NSArray *THArray(id value) { return [value isKindOfClass:NSArray.class] ? value : @[]; }
-static NSString *THIdentifier(id device) { return THString(device, @"deviceID"); }
+static NSString *THIdentifier(id device) { return THString(device, TH_SEL("deviceID")); }
 
 @interface THPrivateAudioBridge ()
 @property (nonatomic, strong) id discovery;
@@ -55,6 +53,8 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
 @implementation THPrivateAudioBridge {
     THPrivateAudioRuntime *_runtime;
     THAudioMutationGate _performIfRunning;
+    BOOL _active;
+    BOOL _stopped;
 }
 - (instancetype)initWithPerformIfRunning:(THAudioMutationGate)performIfRunning {
     return [self initWithRuntime:THPrivateAudioRuntime.systemRuntime performIfRunning:performIfRunning];
@@ -76,14 +76,14 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
     // Entitlements cannot change while this process is running. Suppress only
     // the verified denial; transient errors and unavailable ABIs remain retryable.
     if (self.systemContext || self.systemContextPermissionDenied) return;
-    self.systemContext = THObject([_runtime classNamed:@"AVOutputContext"], @"sharedSystemAudioContext");
+    self.systemContext = THObject([_runtime classNamed:@"AVOutputContext"], TH_SEL("sharedSystemAudioContext"));
     if (self.systemContext) return;
 
     self.systemContextFactoryStatus = nil;
     self.systemContextFactoryReturnedContext = NO;
-    id factory = THObject([_runtime classNamed:@"AVFigRoutingContextOutputContextImpl"], @"routingContextFactory");
+    id factory = THObject([_runtime classNamed:@"AVFigRoutingContextOutputContextImpl"], TH_SEL("routingContextFactory"));
     self.systemContextFactoryClass = factory ? NSStringFromClass([factory class]) : @"unavailable";
-    NSString *selector = @"copySystemAudioContextWithAllocator:options:context:";
+    SEL selector = TH_SEL("copySystemAudioContextWithAllocator:options:context:");
     if (!THMatches(factory, selector, "i40@0:8^{__CFAllocator=}16^{__CFDictionary=}24^^{OpaqueFigRoutingContext}32")) {
         self.systemContextFactoryState = factory ? @"unsupportedABI" : @"unavailable";
         return;
@@ -94,7 +94,7 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
     self.systemContextFactoryState = @"calling";
     @try {
         SInt32 status = ((SInt32 (*)(id, SEL, CFAllocatorRef, CFDictionaryRef, THFigRoutingContextRef *))objc_msgSend)(
-            factory, NSSelectorFromString(selector), kCFAllocatorDefault, NULL, &context);
+            factory, selector, kCFAllocatorDefault, NULL, &context);
         self.systemContextFactoryStatus = @(status);
         self.systemContextFactoryReturnedContext = context != NULL;
         self.systemContextPermissionDenied = status == THSystemContextPermissionDenied;
@@ -107,19 +107,56 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
     }
 }
 
-- (BOOL)startWithError:(NSError **)error {
-    if (self.discovery) return YES;
+- (void)teardownSession {
+    if (_active && self.discovery) {
+        @try {
+            SEL setMode = TH_SEL("setDiscoveryMode:");
+            if (THMatches(self.discovery, setMode, "v24@0:8q16"))
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(self.discovery, setMode, 0);
+        } @catch (__unused NSException *exception) { }
+    }
+    _active = NO;
+    self.discovery = nil;
+    self.systemContext = nil;
+    self.devicesByID = @{};
+    self.startedAt = nil;
     [self resetSystemContextDiagnostics];
+}
+
+- (BOOL)startWithError:(NSError **)error {
+    if (_stopped) {
+        if (error) *error = THPrivateError(NSUserCancelledError, NSLocalizedStringWithDefaultValue(@"native.discovery.quitting", nil, NSBundle.mainBundle, @"The app is quitting. AirPlay discovery was not started.", @"AirPlay status or error shown to the user."));
+        return NO;
+    }
+    if (_active) return YES;
     @try {
+        if (self.discovery) {
+            SEL setMode = TH_SEL("setDiscoveryMode:");
+            if (!THMatches(self.discovery, setMode, "v24@0:8q16")) {
+                if (error) *error = THPrivateError(2, NSLocalizedStringWithDefaultValue(@"native.discovery.session_failed", nil, NSBundle.mainBundle, @"Unable to create an AirPlay discovery session.", @"AirPlay status or error shown to the user."));
+                return NO;
+            }
+            if (!THPerformAudioMutation(_performIfRunning, ^{
+                self->_active = YES;
+                self.startedAt = NSDate.date;
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(self.discovery, setMode, 2);
+            })) {
+                if (error) *error = THPrivateError(NSUserCancelledError, NSLocalizedStringWithDefaultValue(@"native.discovery.quitting", nil, NSBundle.mainBundle, @"The app is quitting. AirPlay discovery was not started.", @"AirPlay status or error shown to the user."));
+                return NO;
+            }
+            [self refreshSystemContext];
+            return YES;
+        }
+        [self resetSystemContextDiagnostics];
         Class cls = [_runtime classNamed:@"AVOutputDeviceDiscoverySession"];
-        Method initializer = class_getInstanceMethod(cls, NSSelectorFromString(@"initWithDeviceFeatures:"));
-        if (!_runtime.avRoutingAvailable || !initializer || strcmp(method_getTypeEncoding(initializer), "@24@0:8Q16") != 0) {
+        if (!_runtime.avRoutingAvailable || !THRuntimeClassMatchesInstanceSelector(cls, TH_SEL("initWithDeviceFeatures:"), "@24@0:8Q16")) {
             if (error) *error = THPrivateError(1, NSLocalizedStringWithDefaultValue(@"native.discovery.unavailable", nil, NSBundle.mainBundle, @"AirPlay discovery is unavailable on this system.", @"AirPlay status or error shown to the user."));
             return NO;
         }
         id session = [(id<THPrivateDiscoveryInitializer>)[cls alloc] initWithDeviceFeatures:1];
-        if (!THMatches(session, @"setDiscoveryMode:", "v24@0:8q16") ||
-            !THMatches(session, @"availableOutputDevicesObject", "@16@0:8")) {
+        SEL setMode = TH_SEL("setDiscoveryMode:");
+        if (!THMatches(session, setMode, "v24@0:8q16") ||
+            !THMatches(session, TH_SEL("availableOutputDevicesObject"), "@16@0:8")) {
             if (error) *error = THPrivateError(2, NSLocalizedStringWithDefaultValue(@"native.discovery.session_failed", nil, NSBundle.mainBundle, @"Unable to create an AirPlay discovery session.", @"AirPlay status or error shown to the user."));
             return NO;
         }
@@ -127,8 +164,9 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
             // Keep a possibly effective/throwing submission for scoped teardown.
             // A rejected gate leaves only the local, unstarted session to release.
             self.discovery = session;
+            self->_active = YES;
             self.startedAt = NSDate.date;
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(session, NSSelectorFromString(@"setDiscoveryMode:"), 2);
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(session, setMode, 2);
         })) {
             if (error) *error = THPrivateError(NSUserCancelledError, NSLocalizedStringWithDefaultValue(@"native.discovery.quitting", nil, NSBundle.mainBundle, @"The app is quitting. AirPlay discovery was not started.", @"AirPlay status or error shown to the user."));
             return NO;
@@ -137,25 +175,39 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
         return YES;
     } @catch (NSException *exception) {
         if (error) *error = THPrivateError(3, [NSLocalizedStringWithDefaultValue(@"native.discovery.initialization_failed", nil, NSBundle.mainBundle, @"Unable to initialize AirPlay: ", @"AirPlay status or error shown to the user. Followed by an unlocalized system exception name; preserve the trailing space.") stringByAppendingString:exception.name]);
-        [self stop];
+        [self teardownSession];
         return NO;
     }
 }
 
-- (NSDictionary<NSString *, id> *)snapshotWithError:(NSError **)error {
-    if (!self.discovery && ![self startWithError:error]) return nil;
+- (void)pause {
+    if (_stopped || !_active || !self.discovery) return;
+    _active = NO;
     @try {
-        // Keep this discovery session detailed until stop sets mode 0.
+        SEL setMode = TH_SEL("setDiscoveryMode:");
+        if (THMatches(self.discovery, setMode, "v24@0:8q16"))
+            ((void (*)(id, SEL, NSInteger))objc_msgSend)(self.discovery, setMode, 0);
+    } @catch (__unused NSException *exception) { }
+    self.devicesByID = @{};
+    self.startedAt = nil;
+}
+
+- (NSDictionary<NSString *, id> *)snapshotWithError:(NSError **)error {
+    if (!_active && ![self startWithError:error]) return nil;
+    @try {
+        // Keep this discovery session detailed while active until pause/stop sets mode 0.
         [self refreshSystemContext];
-        id available = THObject(self.discovery, @"availableOutputDevicesObject");
-        if (!available || !THMatches(available, @"otherDevices", "@16@0:8")) {
+        id available = THObject(self.discovery, TH_SEL("availableOutputDevicesObject"));
+        SEL otherDevicesSel = TH_SEL("otherDevices");
+        if (!available || !THMatches(available, otherDevicesSel, "@16@0:8")) {
             if (error) *error = THPrivateError(4, NSLocalizedStringWithDefaultValue(@"native.discovery.list_unreadable", nil, NSBundle.mainBundle, @"AirPlay discovery did not return a readable device list.", @"AirPlay status or error shown to the user."));
             return nil;
         }
-        id otherValue = THObject(available, @"otherDevices");
+        id otherValue = THObject(available, otherDevicesSel);
         NSArray *other = THArray(otherValue);
-        NSArray *recent = THArray(THObject(available, @"recentlyUsedDevices"));
-        NSArray *selected = THArray(THObject(self.systemContext, @"outputDevices"));
+        NSArray *recent = THArray(THObject(available, TH_SEL("recentlyUsedDevices")));
+        SEL outputDevicesSel = TH_SEL("outputDevices");
+        NSArray *selected = THArray(THObject(self.systemContext, outputDevicesSel));
         NSMutableSet *selectedIDs = [NSMutableSet set];
         NSMutableSet *ambiguousSelectedIDs = [NSMutableSet set];
         for (id device in selected) {
@@ -183,19 +235,24 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
             NSString *identifier = THIdentifier(device);
             if (identifier && !devices[identifier]) devices[identifier] = device;
         }
-        BOOL contextReadable = THMatches(self.systemContext, @"outputDevices", "@16@0:8");
-        BOOL contextWritable = contextReadable && THMatches(self.systemContext, @"setOutputDevice:options:", "v32@0:8@16@24");
+        BOOL contextReadable = THMatches(self.systemContext, outputDevicesSel, "@16@0:8");
+        BOOL contextWritable = contextReadable && THMatches(self.systemContext, TH_SEL("setOutputDevice:options:"), "v32@0:8@16@24");
         NSMutableArray *routes = [NSMutableArray array];
+        SEL deviceNameSel = TH_SEL("deviceName");
+        SEL deviceFeaturesSel = TH_SEL("deviceFeatures");
+        SEL isCachedSel = TH_SEL("isCached");
+        SEL isDisabledSel = TH_SEL("isDeviceDisabled");
+        SEL requiresAuthSel = TH_SEL("requiresAuthorization");
         for (NSString *identifier in devices) {
             id device = devices[identifier];
-            NSString *name = THString(device, @"deviceName");
-            if (!name || !THMatches(device, @"deviceFeatures", "Q16@0:8")) continue;
-            NSUInteger features = ((NSUInteger (*)(id, SEL))objc_msgSend)(device, NSSelectorFromString(@"deviceFeatures"));
+            NSString *name = THString(device, deviceNameSel);
+            if (!name || !THMatches(device, deviceFeaturesSel, "Q16@0:8")) continue;
+            NSUInteger features = ((NSUInteger (*)(id, SEL))objc_msgSend)(device, deviceFeaturesSel);
             if ((features & 1) == 0) continue;
             // Do not guess transport numbers or claim a MAC address is a HAL UID.
             BOOL selectable = contextWritable && ![duplicateIDs containsObject:identifier] &&
-                !THBool(device, @"isCached", YES) && !THBool(device, @"isDeviceDisabled", YES) &&
-                !THBool(device, @"requiresAuthorization", YES);
+                !THBool(device, isCachedSel, YES) && !THBool(device, isDisabledSel, YES) &&
+                !THBool(device, requiresAuthSel, YES);
             [routes addObject:@{@"identifier":identifier, @"name":name, @"transport":@"unknown",
                 @"isSelected":@([selectedIDs containsObject:identifier]), @"canSelect":@(selectable),
                 // This evidence cannot grant AV permission. It distinguishes a
@@ -246,7 +303,7 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
             return NO;
         }
         BOOL submitted = THPerformAudioMutation(performIfRunning, ^{
-            ((void (*)(id, SEL, id, id))objc_msgSend)(self.systemContext, NSSelectorFromString(@"setOutputDevice:options:"), target, nil);
+            ((void (*)(id, SEL, id, id))objc_msgSend)(self.systemContext, TH_SEL("setOutputDevice:options:"), target, nil);
         });
         if (!submitted) {
             if (error) *error = THPrivateError(8, NSLocalizedStringWithDefaultValue(@"native.selection.quitting", nil, NSBundle.mainBundle, @"The app is quitting. No switch request was submitted.", @"AirPlay status or error shown to the user."));
@@ -260,14 +317,7 @@ static NSString *THIdentifier(id device) { return THString(device, @"deviceID");
 }
 
 - (void)stop {
-    @try {
-        if (THMatches(self.discovery, @"setDiscoveryMode:", "v24@0:8q16"))
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(self.discovery, NSSelectorFromString(@"setDiscoveryMode:"), 0);
-    } @catch (__unused NSException *exception) { }
-    self.discovery = nil;
-    self.systemContext = nil;
-    self.devicesByID = @{};
-    self.startedAt = nil;
-    [self resetSystemContextDiagnostics];
+    _stopped = YES;
+    [self teardownSession];
 }
 @end

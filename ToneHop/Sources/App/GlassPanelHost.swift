@@ -194,11 +194,9 @@ final class GlassPanelHost {
         }
         if window.isVisible, let transition {
             guard changed else { return }
-            // Changing natural height moves the resting origin to keep the
-            // top edge anchored. Preserve only the ongoing 5pt travel offset.
-            window.setFrameOrigin(restingOrigin.offsetBy(dy: visibleOffset))
             runTransition(transition)
-        } else if !window.isVisible || desiredVisible {
+        } else if !changed, !window.isVisible || desiredVisible,
+                  window.frame.origin != restingOrigin {
             window.setFrameOrigin(restingOrigin)
         }
     }

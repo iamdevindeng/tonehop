@@ -151,6 +151,8 @@ struct AudioVolumeRowState: Equatable, Sendable {
         return Int((value * 100).rounded())
     }
     var isMuted: Bool { snapshot?.mute.isAudiblyMuted == true }
+    var showsTrack: Bool { value != nil && snapshot?.capability.issue != .unsupported }
+    var hasHint: Bool { showsTrack && (issue != nil || isMuted) }
 }
 
 enum AudioVolumeScalar {

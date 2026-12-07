@@ -301,6 +301,40 @@ final class StatusBarPopoverTests: XCTestCase {
         XCTAssertTrue(routes.selectedIdentifiers.isEmpty)
     }
 
+    func testEventMonitorsAreInstalledOnlyWhilePopoverIsVisible() async throws {
+        let hardware = PopoverTestHardware()
+        let routes = PopoverTestRoutes()
+        let store = AudioStore(hardware: hardware, routes: routes)
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let controller = StatusBarController(store: store, statusItem: item)
+        defer { controller.stop(); store.stop() }
+        XCTAssertFalse(controller.hasActiveEventMonitors,
+                       "Event monitors must stay uninstalled while the popover is hidden.")
+        let button = try XCTUnwrap(item.button)
+        await waitUntil("status anchor ready") { button.window?.isVisible == true }
+        let existing = Set(NSApp.windows.filter(\.isVisible).map(ObjectIdentifier.init))
+
+        button.performClick(nil)
+        await waitUntil("popover opens and installs event monitors") {
+            self.newPopoverWindow(excluding: existing, anchor: button.window) != nil
+        }
+        let panel = try XCTUnwrap(newPopoverWindow(excluding: existing, anchor: button.window))
+        XCTAssertTrue(controller.hasActiveEventMonitors)
+
+        button.performClick(nil)
+        await waitUntil("closing removes event monitors") {
+            !panel.isVisible && !controller.hasActiveEventMonitors
+        }
+
+        button.performClick(nil)
+        await waitUntil("reopening reinstalls event monitors") {
+            panel.isVisible && controller.hasActiveEventMonitors
+        }
+        controller.stop()
+        XCTAssertFalse(controller.hasActiveEventMonitors,
+                       "Stopping the controller must remove all event monitors.")
+    }
+
     private var speakerTooltip: String {
         // These popover fixtures intentionally omit a volume coordinator.
         "Test speaker\n" + expectedLocalized("Reading volume…", "正在读取音量…")
@@ -313,7 +347,7 @@ final class StatusBarPopoverTests: XCTestCase {
 
     private func newPopoverWindow(excluding visibleIDs: Set<ObjectIdentifier>, anchor: NSWindow?) -> NSWindow? {
         NSApp.windows.first {
-            $0 !== anchor && !visibleIDs.contains(ObjectIdentifier($0))
+            $0 is NSPanel && $0 !== anchor && !visibleIDs.contains(ObjectIdentifier($0))
                 && $0.isVisible && $0.alphaValue >= 0.99 && !$0.ignoresMouseEvents
         }
     }

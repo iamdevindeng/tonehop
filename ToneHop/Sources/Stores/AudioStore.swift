@@ -12,6 +12,7 @@ protocol PrivateRouting: AnyObject {
     func beginShutdown()
     func systemOutputDidChange()
     func setPeriodicObservation(_ active: Bool)
+    func setDiscoveryActive(_ active: Bool) async
     func snapshot() -> PrivateRouteSnapshot
     func freshSnapshot() async -> PrivateRouteSnapshot
     func select(identifier: String) async throws
@@ -27,6 +28,7 @@ extension PrivateRouting {
     func freshSnapshot() async -> PrivateRouteSnapshot { snapshot() }
     func systemOutputDidChange() {}
     func setPeriodicObservation(_ active: Bool) {}
+    func setDiscoveryActive(_ active: Bool) async {}
     func shutdown() async throws { stop() }
     func ownedStreamForExit() async throws -> OwnedRouteExitEvidence? {
         throw AudioServiceError.unavailable(String(localized: "audio.exit_check_unsupported", defaultValue: "The current audio service does not support checking cleanup before quitting."))
@@ -46,7 +48,7 @@ final class AudioStore {
     private(set) var feedback = String(localized: "audio.reading_devices", defaultValue: "Loading sound output devices…")
     private(set) var feedbackKind = FeedbackKind.neutral
     private(set) var failureEvent: PresentationFailure?
-    private enum FeedbackPresentation {
+    private enum FeedbackPresentation: Equatable {
         case ordinary, targetFailure(String), incomplete, unconfirmed
     }
     private struct TransientFailure {
@@ -86,6 +88,8 @@ final class AudioStore {
     @ObservationIgnored private let observerRetryDelay: Duration
     @ObservationIgnored private let pollingInterval: Duration
     @ObservationIgnored private let failureFeedbackDuration: Duration
+    @ObservationIgnored private let discoveryWarmupTimeout: Duration
+    @ObservationIgnored private let discoveryWarmupPollInterval: Duration
     @ObservationIgnored private let logger = Logger(subsystem: "com.dengziyi.ToneHop", category: "audio")
     @ObservationIgnored private var refreshTask: Task<Void, Never>?
     @ObservationIgnored private var monitorTask: Task<Void, Never>?
@@ -110,8 +114,14 @@ final class AudioStore {
     @ObservationIgnored private var backgroundReadEpoch = 0
     @ObservationIgnored private var needsRefresh = false
     @ObservationIgnored private var started = false
+    private enum DiscoveryDemand: Hashable { case panel, selection, diagnostics }
     // Non-panel owners, including diagnostics, retain periodic observation.
     @ObservationIgnored private(set) var isPanelVisible = true
+    @ObservationIgnored private var discoveryDemands: Set<DiscoveryDemand> = [.panel]
+    @ObservationIgnored private var isDiscoverySuspendedForSleep = false
+    @ObservationIgnored private var appliedDiscoveryActive: Bool?
+    @ObservationIgnored private var lastSentDiscoveryActive: Bool?
+    @ObservationIgnored private var discoverySyncTask: Task<Void, Never>?
     @ObservationIgnored private var observerWarning: String?
     @ObservationIgnored private var confirmedTargetID: String?
     @ObservationIgnored private var feedbackBeforeCatalogReadFailure: (message: String, kind: FeedbackKind, presentation: FeedbackPresentation)?
@@ -132,7 +142,9 @@ final class AudioStore {
     init(hardware: any AudioHardwareProviding = CoreAudioService(),
          routes: any PrivateRouting = PrivateRouteService(), timeout: Duration = .seconds(15),
          observerRetryDelay: Duration = .seconds(30), pollingInterval: Duration = .seconds(2),
-         failureFeedbackDuration: Duration = .seconds(5)) {
+         failureFeedbackDuration: Duration = .seconds(5),
+         discoveryWarmupTimeout: Duration = .seconds(5),
+         discoveryWarmupPollInterval: Duration = .milliseconds(200)) {
         self.hardware = hardware
         self.routes = routes
         routes.bindServiceEpoch(hardware.serviceEpoch)
@@ -143,12 +155,19 @@ final class AudioStore {
         self.observerRetryDelay = observerRetryDelay
         self.pollingInterval = pollingInterval
         self.failureFeedbackDuration = failureFeedbackDuration
+        self.discoveryWarmupTimeout = discoveryWarmupTimeout
+        self.discoveryWarmupPollInterval = discoveryWarmupPollInterval
+    }
+
+    var wantsDiscoveryActive: Bool {
+        !shuttingDown && !isDiscoverySuspendedForSleep && !discoveryDemands.isEmpty
     }
 
     func start() {
         guard !started, !shuttingDown else { return }
         started = true
         routes.onChange = { [weak self] in self?.refresh() }
+        syncDiscoveryActive()
         routes.setPeriodicObservation(needsPeriodicRefresh)
         routes.start()
         let delivery = AudioChangeDelivery { [weak self] in
@@ -163,11 +182,49 @@ final class AudioStore {
     func setPanelVisible(_ visible: Bool) {
         guard !shuttingDown, isPanelVisible != visible else { return }
         isPanelVisible = visible
+        if visible { discoveryDemands.insert(.panel) }
+        else { discoveryDemands.remove(.panel) }
+        syncDiscoveryActive()
         updatePeriodicObservation()
     }
 
+    func setDiscoverySuspendedForSleep(_ suspended: Bool) {
+        guard !shuttingDown, isDiscoverySuspendedForSleep != suspended else { return }
+        isDiscoverySuspendedForSleep = suspended
+        syncDiscoveryActive()
+        updatePeriodicObservation()
+    }
+
+    func setDiagnosticsDiscoveryActive(_ active: Bool) {
+        guard !shuttingDown else { return }
+        let changed = active ? discoveryDemands.insert(.diagnostics).inserted
+                             : discoveryDemands.remove(.diagnostics) != nil
+        guard changed else { return }
+        syncDiscoveryActive()
+        updatePeriodicObservation()
+    }
+
+    private func syncDiscoveryActive(force: Bool = false) {
+        guard (started || force), !shuttingDown else { return }
+        let target = wantsDiscoveryActive
+        guard appliedDiscoveryActive != target else { return }
+        appliedDiscoveryActive = target
+        let routes = self.routes
+        let previous = discoverySyncTask
+        discoverySyncTask = Task { [weak self] in
+            await AudioServiceOperation.$lease.withValue(nil) { [weak self] in
+                await previous?.value
+                guard let self, !self.shuttingDown,
+                      self.appliedDiscoveryActive == target,
+                      self.lastSentDiscoveryActive != target else { return }
+                self.lastSentDiscoveryActive = target
+                await routes.setDiscoveryActive(target)
+            }
+        }
+    }
+
     private var needsPeriodicRefresh: Bool {
-        isPanelVisible || observerWarning != nil || installedObservationRevision != observationRevision
+        wantsDiscoveryActive || observerWarning != nil || installedObservationRevision != observationRevision
     }
 
     private func updatePeriodicObservation() {
@@ -179,8 +236,20 @@ final class AudioStore {
             return
         }
         guard monitorTask == nil else { return }
+        // Check refreshTask when tick 0 executes (after synchronous callers like
+        // showPopover's setPanelVisible(true); store.refresh() return) so we
+        // don't queue an immediate duplicate read on popover open.
         monitorTask = Task { [weak self, pollingInterval] in
+            var isFirstTick = true
             while !Task.isCancelled {
+                if isFirstTick {
+                    isFirstTick = false
+                    if let self, !self.shuttingDown, self.needsPeriodicRefresh, self.refreshTask != nil {
+                        self.ensureHardwareObservation()
+                        do { try await Task.sleep(for: pollingInterval) } catch { return }
+                        continue
+                    }
+                }
                 guard self?.periodicTick() == true else { return }
                 do { try await Task.sleep(for: pollingInterval) } catch { return }
             }
@@ -330,6 +399,10 @@ final class AudioStore {
     private func beginShutdown() -> Task<Void, any Error> {
         if let shutdownTask { return shutdownTask }
         shuttingDown = true
+        discoveryDemands.removeAll()
+        let pendingDiscovery = discoverySyncTask
+        pendingDiscovery?.cancel()
+        discoverySyncTask = nil
         cancelFeedbackExpiry()
         onShutdown?()
         hardwareChangeDelivery?.close()
@@ -349,6 +422,7 @@ final class AudioStore {
         let task = Task {
             await closeInteractions?()
             await pending?.value
+            await pendingDiscovery?.value
             await refreshing?.value
             await monitoring?.value
             await observation?.value
@@ -422,13 +496,24 @@ final class AudioStore {
             return
         }
         let matches = devices.filter { $0.shortcutTarget == target }
-        guard matches.count == 1, let device = matches.first else {
-            let message = matches.isEmpty ? String(localized: "audio.target_offline_or_unconfirmed", defaultValue: "The device is offline or its identity is unconfirmed. Check it and try again.") : AudioServiceError.ambiguousIdentity.localizedDescription
+        if matches.count > 1 {
+            let message = AudioServiceError.ambiguousIdentity.localizedDescription
             setFeedback(message, kind: .failure)
             onSelectionResult?(AudioSelectionResult(request: request, outcome: .failed(message)))
             return
         }
-        select(device, request: request)
+        if case .receiver = target, !isDiscoverySuspendedForSleep,
+           !wantsDiscoveryActive || discoveryInventory.presence(of: target) == .unconfirmed {
+            selectReceiverWithDiscoveryWake(target: target, request: request)
+            return
+        }
+        if let device = matches.first {
+            select(device, request: request)
+            return
+        }
+        let message = String(localized: "audio.target_offline_or_unconfirmed", defaultValue: "The device is offline or its identity is unconfirmed. Check it and try again.")
+        setFeedback(message, kind: .failure)
+        onSelectionResult?(AudioSelectionResult(request: request, outcome: .failed(message)))
     }
 
     func select(_ requested: AudioDevice) {
@@ -451,6 +536,22 @@ final class AudioStore {
         // system may already have changed output while its notification or our
         // previous directory read is still pending.
         let needsCurrentSelectionCheck = currentDeviceID == device.id
+        let holdSelectionDiscovery: Bool
+        let needsDiscoverySync: Bool
+        if case .privateRoute = device.backend, !isDiscoverySuspendedForSleep {
+            let wasActive = wantsDiscoveryActive
+            holdSelectionDiscovery = discoveryDemands.insert(.selection).inserted
+            if holdSelectionDiscovery, !wasActive {
+                syncDiscoveryActive(force: true)
+                updatePeriodicObservation()
+                needsDiscoverySync = true
+            } else {
+                needsDiscoverySync = false
+            }
+        } else {
+            holdSelectionDiscovery = false
+            needsDiscoverySync = false
+        }
         isSwitching = true
         selectionRequest = selection
         onInteractionChange?(.switching, true)
@@ -477,21 +578,7 @@ final class AudioStore {
             await AudioServiceOperation.$lease.withValue(serviceLease) { [weak self] in
                 guard let self else { return }
                 defer {
-                    if requestID == request {
-                        let didTimeOut = timedOutRequestID == request
-                        requestID = nil
-                        timedOutRequestID = nil
-                        timeoutTask?.cancel()
-                        timeoutTask = nil
-                        isSwitching = false
-                        switchTask = nil
-                        if didTimeOut, feedbackKind == .progress {
-                            setFeedback(ordinaryFeedback, kind: .neutral)
-                        }
-                        completeSelection(selection, .ignored)
-                        onInteractionChange?(.switching, false)
-                        if didTimeOut || needsRefresh { refresh() }
-                    }
+                    finishSwitch(request: request, selection: selection, releaseSelectionDiscovery: holdSelectionDiscovery)
                 }
                 logger.info("Switch requested; backend=\(String(describing: device.transport), privacy: .public)")
                 var selectionSubmitted = false
@@ -501,74 +588,217 @@ final class AudioStore {
                     await drainInteractions?()
                     try Task.checkCancellation()
                     guard !shuttingDown else { throw CancellationError() }
+                    if needsDiscoverySync {
+                        await discoverySyncTask?.value
+                        try Task.checkCancellation()
+                        guard !shuttingDown, requestID == request, timedOutRequestID != request else { return }
+                    }
                     let deadline = ContinuousClock.now.advanced(by: timeout)
-                    if needsCurrentSelectionCheck {
+                    try await performSelection(of: device, request: request, selection: selection,
+                                               needsCurrentSelectionCheck: needsCurrentSelectionCheck,
+                                               deadline: deadline, selectionSubmitted: &selectionSubmitted)
+                } catch is CancellationError {
+                    return
+                } catch {
+                    await handleSelectionError(error, for: device, request: request, selection: selection,
+                                               selectionSubmitted: selectionSubmitted)
+                }
+            }
+        }
+    }
+
+    private func selectReceiverWithDiscoveryWake(target: AudioTargetIdentity, request selection: AudioSelectionRequest) {
+        let targetID: String
+        if case let .receiver(identifier) = target { targetID = "route:\(identifier)" }
+        else { return }
+        let fallbackName = devices.first(where: { $0.id == targetID })?.name ?? targetID
+        isSwitching = true
+        selectionRequest = selection
+        onInteractionChange?(.switching, true)
+        confirmedTargetID = nil
+        setFeedback(String(localized: "audio.confirm_device_status", defaultValue: "Confirming device status…"), kind: .progress)
+        let acquiredSelectionDiscovery = discoveryDemands.insert(.selection).inserted
+        syncDiscoveryActive(force: true)
+        updatePeriodicObservation()
+        let request = selection.id
+        requestID = request
+        timeoutTask = Task { [weak self, timeout] in
+            do { try await Task.sleep(for: timeout) } catch { return }
+            guard let self, requestID == request else { return }
+            timedOutRequestID = request
+            switchTask?.cancel()
+            let name = devices.first(where: { $0.id == targetID })?.name ?? fallbackName
+            setFeedback(String(localized: "audio.target_switch_unconfirmed", defaultValue: "Could not confirm the switch to \(name). Check the device and try again."), kind: .failure,
+                        presentation: .unconfirmed, clearWhenSelected: targetID)
+            completeSelection(selection, .failed(feedback))
+            refresh()
+        }
+        let serviceLease = hardware.serviceEpoch?.capture()
+        switchTask = Task { [weak self] in
+            await AudioServiceOperation.$lease.withValue(serviceLease) { [weak self] in
+                guard let self else { return }
+                defer {
+                    finishSwitch(request: request, selection: selection, releaseSelectionDiscovery: acquiredSelectionDiscovery)
+                }
+                var selectionSubmitted = false
+                var resolvedDevice: AudioDevice?
+                do {
+                    try Task.checkCancellation()
+                    guard !shuttingDown else { throw CancellationError() }
+                    await drainInteractions?()
+                    try Task.checkCancellation()
+                    guard !shuttingDown else { throw CancellationError() }
+                    await discoverySyncTask?.value
+                    try Task.checkCancellation()
+                    guard !shuttingDown, requestID == request, timedOutRequestID != request else { return }
+                    let deadline = ContinuousClock.now.advanced(by: timeout)
+                    let warmupDeadline = min(deadline, ContinuousClock.now.advanced(by: discoveryWarmupTimeout))
+                    while !Task.isCancelled {
                         guard try await loadSnapshot(forSwitch: request, refreshRoutes: true) else {
                             throw CancellationError()
                         }
                         guard requestID == request, timedOutRequestID != request else { return }
-                        if currentDeviceID == device.id {
-                            // Fresh identity can retire this target's old warning;
-                            // it does not change the previous request's outcome.
-                            dismissConfirmedFailure()
-                            completeSelection(selection, .alreadySelected)
-                            return
+                        let matches = devices.filter { $0.shortcutTarget == target }
+                        if matches.count > 1 { throw AudioServiceError.ambiguousIdentity }
+                        if let device = matches.first, device.isAvailable {
+                            resolvedDevice = device
+                            break
                         }
-                        guard let current = devices.first(where: { $0.id == device.id }), current.isAvailable else {
-                            throw AudioServiceError.unavailable(String(localized: "audio.device_unavailable", defaultValue: "The device is unavailable. Try again later."))
+                        if discoveryInventory.presence(of: target) == .missing {
+                            throw AudioServiceError.unavailable(String(localized: "audio.target_offline_or_unconfirmed", defaultValue: "The device is offline or its identity is unconfirmed. Check it and try again."))
                         }
-                        confirmedTargetID = nil
-                        setFeedback(String(localized: "audio.switching_to", defaultValue: "Switching to \(device.name)…"), kind: .progress)
+                        guard ContinuousClock.now < warmupDeadline else {
+                            if let unavailable = matches.first {
+                                resolvedDevice = unavailable
+                                throw AudioServiceError.unavailable(unavailable.unavailableReason ?? String(localized: "audio.device_unavailable", defaultValue: "The device is unavailable. Try again later."))
+                            }
+                            throw AudioServiceError.unavailable(String(localized: "audio.target_offline_or_unconfirmed", defaultValue: "The device is offline or its identity is unconfirmed. Check it and try again."))
+                        }
+                        try await Task.sleep(for: discoveryWarmupPollInterval)
                     }
-                    try await deviceStrategies.select(device, isShuttingDown: { shuttingDown })
-                    selectionSubmitted = true
-                    try Task.checkCancellation()
-                    guard requestID == request, timedOutRequestID != request else { return }
-                    while !Task.isCancelled {
-                        try await loadSnapshot(forSwitch: request)
-                        guard requestID == request, timedOutRequestID != request else { return }
-                        if currentDeviceID == device.id {
-                            confirmedTargetID = device.id
-                            setFeedback(String(localized: "audio.switched_to", defaultValue: "Switched to \(devices.first(where: { $0.id == device.id })?.name ?? device.name)"), kind: .success)
-                            completeSelection(selection, .selected)
-                            logger.info("Switch confirmed by system readback")
-                            return
+                    guard let device = resolvedDevice else { return }
+                    if currentDeviceID == device.id {
+                        dismissConfirmedFailure()
+                        if feedbackKind == .progress {
+                            setFeedback(ordinaryFeedback, kind: .neutral)
                         }
-                        guard ContinuousClock.now < deadline else {
-                            throw AudioServiceError.unavailable(String(localized: "audio.target_switch_unconfirmed", defaultValue: "Could not confirm the switch to \(device.name). Check the device and try again."))
-                        }
-                        try await Task.sleep(for: .milliseconds(200))
+                        completeSelection(selection, .alreadySelected)
+                        return
                     }
+                    setFeedback(String(localized: "audio.switching_to", defaultValue: "Switching to \(device.name)…"), kind: .progress)
+                    try await performSelection(of: device, request: request, selection: selection,
+                                               needsCurrentSelectionCheck: false,
+                                               deadline: deadline, selectionSubmitted: &selectionSubmitted)
                 } catch is CancellationError {
                     return
                 } catch {
-                    guard !Task.isCancelled, !shuttingDown, requestID == request, timedOutRequestID != request else { return }
-                    // Best-effort refresh keeps the selected row tied to the real system result.
-                    let reconciled = (try? await loadSnapshot(forSwitch: request)) == true
-                    guard requestID == request, timedOutRequestID != request else { return }
-                    let presentation: FeedbackPresentation
-                    // A backend can submit and then exhaust its own readback
-                    // deadline before the strategy returns. Preserve that typed
-                    // uncertainty instead of treating the throw as a refusal.
-                    let backendUnconfirmed = if case AudioServiceError.selectionUnconfirmed = error { true } else { false }
-                    if !reconciled || selectionSubmitted || backendUnconfirmed {
-                        presentation = .unconfirmed
-                    } else if currentDeviceID == device.id {
-                        // The output reached the target, but the strategy's leave
-                        // cleanup did not complete. Preserve that failure without
-                        // contradicting the fresh system readback.
-                        presentation = .incomplete
+                    if let device = resolvedDevice {
+                        await handleSelectionError(error, for: device, request: request, selection: selection,
+                                                   selectionSubmitted: selectionSubmitted)
                     } else {
-                        presentation = .targetFailure(device.name)
+                        guard !Task.isCancelled, !shuttingDown, requestID == request, timedOutRequestID != request else { return }
+                        setFeedback(error.localizedDescription, kind: .failure)
+                        completeSelection(selection, .failed(error.localizedDescription))
+                        logger.error("On-demand discovery switch rejected: \(error.localizedDescription, privacy: .public)")
                     }
-                    let failureTargetID: String? = if case .incomplete = presentation { nil } else { device.id }
-                    setFeedback(error.localizedDescription, kind: .failure,
-                                presentation: presentation, clearWhenSelected: failureTargetID)
-                    completeSelection(selection, .failed(error.localizedDescription))
-                    logger.error("Switch not confirmed: \(error.localizedDescription, privacy: .public)")
                 }
             }
         }
+    }
+
+    private func finishSwitch(request: UUID, selection: AudioSelectionRequest, releaseSelectionDiscovery: Bool) {
+        if releaseSelectionDiscovery {
+            discoveryDemands.remove(.selection)
+            syncDiscoveryActive(force: true)
+            updatePeriodicObservation()
+        }
+        guard requestID == request else { return }
+        let didTimeOut = timedOutRequestID == request
+        requestID = nil
+        timedOutRequestID = nil
+        timeoutTask?.cancel()
+        timeoutTask = nil
+        isSwitching = false
+        switchTask = nil
+        if feedbackKind == .progress {
+            setFeedback(ordinaryFeedback, kind: .neutral)
+        }
+        completeSelection(selection, .ignored)
+        onInteractionChange?(.switching, false)
+        if didTimeOut || needsRefresh { refresh() }
+    }
+
+    private func performSelection(of device: AudioDevice, request: UUID, selection: AudioSelectionRequest,
+                                  needsCurrentSelectionCheck: Bool, deadline: ContinuousClock.Instant,
+                                  selectionSubmitted: inout Bool) async throws {
+        if needsCurrentSelectionCheck {
+            guard try await loadSnapshot(forSwitch: request, refreshRoutes: true) else {
+                throw CancellationError()
+            }
+            guard requestID == request, timedOutRequestID != request else { return }
+            if currentDeviceID == device.id {
+                // Fresh identity can retire this target's old warning;
+                // it does not change the previous request's outcome.
+                dismissConfirmedFailure()
+                if feedbackKind == .progress {
+                    setFeedback(ordinaryFeedback, kind: .neutral)
+                }
+                completeSelection(selection, .alreadySelected)
+                return
+            }
+            guard let current = devices.first(where: { $0.id == device.id }), current.isAvailable else {
+                throw AudioServiceError.unavailable(String(localized: "audio.device_unavailable", defaultValue: "The device is unavailable. Try again later."))
+            }
+            confirmedTargetID = nil
+            setFeedback(String(localized: "audio.switching_to", defaultValue: "Switching to \(device.name)…"), kind: .progress)
+        }
+        try await deviceStrategies.select(device, isShuttingDown: { shuttingDown })
+        selectionSubmitted = true
+        try Task.checkCancellation()
+        guard requestID == request, timedOutRequestID != request else { return }
+        while !Task.isCancelled {
+            try await loadSnapshot(forSwitch: request)
+            guard requestID == request, timedOutRequestID != request else { return }
+            if currentDeviceID == device.id {
+                confirmedTargetID = device.id
+                setFeedback(String(localized: "audio.switched_to", defaultValue: "Switched to \(devices.first(where: { $0.id == device.id })?.name ?? device.name)"), kind: .success)
+                completeSelection(selection, .selected)
+                logger.info("Switch confirmed by system readback")
+                return
+            }
+            guard ContinuousClock.now < deadline else {
+                throw AudioServiceError.unavailable(String(localized: "audio.target_switch_unconfirmed", defaultValue: "Could not confirm the switch to \(device.name). Check the device and try again."))
+            }
+            try await Task.sleep(for: .milliseconds(200))
+        }
+    }
+
+    private func handleSelectionError(_ error: any Error, for device: AudioDevice, request: UUID,
+                                      selection: AudioSelectionRequest, selectionSubmitted: Bool) async {
+        guard !Task.isCancelled, !shuttingDown, requestID == request, timedOutRequestID != request else { return }
+        // Best-effort refresh keeps the selected row tied to the real system result.
+        let reconciled = (try? await loadSnapshot(forSwitch: request)) == true
+        guard requestID == request, timedOutRequestID != request else { return }
+        let presentation: FeedbackPresentation
+        // A backend can submit and then exhaust its own readback
+        // deadline before the strategy returns. Preserve that typed
+        // uncertainty instead of treating the throw as a refusal.
+        let backendUnconfirmed = if case AudioServiceError.selectionUnconfirmed = error { true } else { false }
+        if !reconciled || selectionSubmitted || backendUnconfirmed {
+            presentation = .unconfirmed
+        } else if currentDeviceID == device.id {
+            // The output reached the target, but the strategy's leave
+            // cleanup did not complete. Preserve that failure without
+            // contradicting the fresh system readback.
+            presentation = .incomplete
+        } else {
+            presentation = .targetFailure(device.name)
+        }
+        let failureTargetID: String? = if case .incomplete = presentation { nil } else { device.id }
+        setFeedback(error.localizedDescription, kind: .failure,
+                    presentation: presentation, clearWhenSelected: failureTargetID)
+        completeSelection(selection, .failed(error.localizedDescription))
+        logger.error("Switch not confirmed: \(error.localizedDescription, privacy: .public)")
     }
 
     private func completeSelection(_ request: AudioSelectionRequest, _ outcome: AudioSelectionOutcome) {
@@ -635,8 +865,8 @@ final class AudioStore {
             bindings.append(AudioVolumeBinding(deviceID: device.id, target: target))
         }
         volumeIdentities = nextIdentities
-        volumeTargets = targets
-        volumeBindings = bindings
+        if volumeTargets != targets { volumeTargets = targets }
+        if volumeBindings != bindings { volumeBindings = bindings }
     }
 
     private func setFeedback(_ message: String, kind: FeedbackKind,
@@ -646,9 +876,9 @@ final class AudioStore {
         // User actions supersede a temporary catalog error. A later successful
         // background read must not restore feedback from before that action.
         feedbackBeforeCatalogReadFailure = nil
-        feedback = message
-        feedbackKind = kind
-        feedbackPresentation = presentation
+        if feedback != message { feedback = message }
+        if feedbackKind != kind { feedbackKind = kind }
+        if feedbackPresentation != presentation { feedbackPresentation = presentation }
         if kind == .failure {
             failureEvent = PresentationFailure(message: presentationFeedback)
             let failure = TransientFailure(targetID: targetID)
@@ -704,8 +934,8 @@ final class AudioStore {
         snapshotSerial += 1
         let serial = snapshotSerial
         let readEpoch = backgroundReadEpoch
-        isRefreshing = true
-        defer { isRefreshing = false }
+        if !isRefreshing { isRefreshing = true }
+        defer { if isRefreshing { isRefreshing = false } }
         let freshRoute: PrivateRouteSnapshot?
         if refreshRoutes || recoveryGeneration != nil {
             // Read the private worker first, then HAL: a slow worker must not
@@ -765,22 +995,30 @@ final class AudioStore {
         lastCatalogReadFailure = nil
         lastHardwareSnapshot = hal
         lastRouteSnapshot = route
-        discoveryInventory = AudioDiscoveryInventory.merge(hal: hal, routes: route)
-        let catalog = AudioCatalog.merge(hal: hal, routes: route)
-            .preservingUnconfirmedDevices(from: devices, discovery: discoveryInventory)
-        devices = catalog.devices
-        currentDeviceID = catalog.currentDeviceID
+        let nextDiscovery = AudioDiscoveryInventory.merge(hal: hal, routes: route)
+        let discoveryChanged = discoveryInventory != nextDiscovery
+        if discoveryChanged { discoveryInventory = nextDiscovery }
+        let catalog = AudioCatalog.merge(hal: hal, routes: route, discovery: nextDiscovery)
+            .preservingUnconfirmedDevices(from: devices, discovery: nextDiscovery)
+        let devicesChanged = devices != catalog.devices
+        if devicesChanged { devices = catalog.devices }
+        let currentChanged = currentDeviceID != catalog.currentDeviceID
+        if currentChanged { currentDeviceID = catalog.currentDeviceID }
+        let previousVolumeBindings = volumeBindings
         updateVolumeProjection(hal: hal, routes: route, devices: catalog.devices)
-        onCatalogChange?(devices, volumeBindings)
+        if devicesChanged || discoveryChanged || currentChanged || volumeBindings != previousVolumeBindings {
+            onCatalogChange?(devices, volumeBindings)
+        }
         let warnings = hal.warnings + [route.warning, observerWarning, catalog.warning].compactMap { $0 }
-        catalogWarning = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
+        let nextWarning = warnings.isEmpty ? nil : warnings.joined(separator: "\n")
+        if catalogWarning != nextWarning { catalogWarning = nextWarning }
 
         guard !isSwitching else { return }
         if let previous = feedbackBeforeCatalogReadFailure {
             feedbackBeforeCatalogReadFailure = nil
-            feedback = previous.message
-            feedbackKind = previous.kind
-            feedbackPresentation = previous.presentation
+            if feedback != previous.message { feedback = previous.message }
+            if feedbackKind != previous.kind { feedbackKind = previous.kind }
+            if feedbackPresentation != previous.presentation { feedbackPresentation = previous.presentation }
         }
         dismissConfirmedFailure()
         if let confirmedTargetID, confirmedTargetID != currentDeviceID {
@@ -788,25 +1026,28 @@ final class AudioStore {
             if feedbackKind == .success { feedbackKind = .neutral }
         }
         if feedbackKind == .neutral {
-            feedback = ordinaryFeedback
+            let ordinary = ordinaryFeedback
+            if feedback != ordinary { feedback = ordinary }
         }
     }
 
     private func publishFailedDiscoveryRead() {
         // A failed fresh read revokes every previous absence conclusion, even
         // when it occurred during selection/volume identity confirmation.
-        discoveryInventory = .unconfirmed
-        devices = devices.map {
+        if discoveryInventory != .unconfirmed { discoveryInventory = .unconfirmed }
+        let failedDevices = devices.map {
             var item = $0
             item.isAvailable = false
             item.unavailableReason = String(localized: "audio.directory_failed", defaultValue: "The device list could not be read. Try again later.")
             item.shortcutTarget = nil
             return item
         }
-        volumeTargets = [:]
+        if devices != failedDevices { devices = failedDevices }
+        if !volumeTargets.isEmpty { volumeTargets = [:] }
         volumeIdentities = [:]
-        volumeBindings = devices.map { AudioVolumeBinding(deviceID: $0.id, target: nil) }
-        currentDeviceID = nil
+        let failedBindings = devices.map { AudioVolumeBinding(deviceID: $0.id, target: nil) }
+        if volumeBindings != failedBindings { volumeBindings = failedBindings }
+        if currentDeviceID != nil { currentDeviceID = nil }
         onCatalogChange?(devices, volumeBindings)
     }
 }

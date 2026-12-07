@@ -35,6 +35,7 @@ FOUNDATION_EXPORT THROperation * _Nullable THRNewOperation(CFTypeRef aggregate, 
 - (void)adoptContext:(CFTypeRef)context;
 - (void)adoptManager:(CFTypeRef)manager;
 - (void)adoptAggregate:(CFTypeRef)aggregate leaf:(CFTypeRef)leaf;
+- (void)adoptLeaf:(CFTypeRef)leaf;
 - (void)copyReferencesFrom:(THRetainedRouteSession *)other;
 - (void)releaseCapture;
 - (void)releaseAll;

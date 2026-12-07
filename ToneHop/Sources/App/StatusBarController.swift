@@ -36,7 +36,22 @@ final class StatusBarController: NSObject {
     private var warningMessage: String?
     private var failureResetTask: Task<Void, Never>?
     private var failureRevision = 0
+    private struct StatusImageKey: Equatable {
+        let deviceIcon: AudioDeviceIcon
+        let content: StatusBarVolumePresentation.Content
+        let hasWarning: Bool
+        let increasedContrast: Bool
+    }
+    private struct StatusMetadataKey: Equatable {
+        let outputName: String
+        let help: String
+        let warningMessage: String?
+    }
+    private var lastStatusImageKey: StatusImageKey?
+    private var lastStatusMetadataKey: StatusMetadataKey?
     #if DEBUG
+    private(set) var statusImageRenderCount = 0
+    var hasActiveEventMonitors: Bool { localEventMonitor != nil || globalMouseMonitor != nil }
     private var debugPresentationTask: Task<Void, Never>?
     #endif
     private let logger = Logger(subsystem: "com.dengziyi.ToneHop", category: "MenuBar")
@@ -93,7 +108,6 @@ final class StatusBarController: NSObject {
 
         for item in quitMenu.items where item.action == #selector(quitApplication) { item.target = self }
 
-        installEventMonitors()
         NotificationCenter.default.addObserver(
             self, selector: #selector(dismissForFocusChange),
             name: NSApplication.didResignActiveNotification, object: NSApp
@@ -129,14 +143,7 @@ final class StatusBarController: NSObject {
         failureResetTask?.cancel()
         presentationRevision += 1
         popover.close()
-        if let localEventMonitor {
-            NSEvent.removeMonitor(localEventMonitor)
-            self.localEventMonitor = nil
-        }
-        if let globalMouseMonitor {
-            NSEvent.removeMonitor(globalMouseMonitor)
-            self.globalMouseMonitor = nil
-        }
+        removeEventMonitors()
         NotificationCenter.default.removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         NSStatusBar.system.removeStatusItem(statusItem)
@@ -211,18 +218,20 @@ final class StatusBarController: NSObject {
         presentationRevision += 1
         let revision = presentationRevision
         isClosing = false
-        store.refresh()
         setPanelVisible(true)
+        store.refresh()
         // The nonactivating panel obtains key status itself. Do not initiate a
         // second application-activation transition while its glass is visible.
         popover.show(from: button)
         guard !stopped, wantsPopoverShown, presentationRevision == revision else { return }
+        installEventMonitors()
         button.highlight(true)
         animate(popover.window, visible: true)
         logger.info("Popover opening: active=\(NSApp.isActive), key=\(self.popover.window.isKeyWindow)")
     }
 
     private func closePopover(reason: String, animated: Bool = true) {
+        removeEventMonitors()
         deletionPresenter.cancel()
         interactions?.cancelRecording()
         wantsPopoverShown = false
@@ -267,6 +276,7 @@ final class StatusBarController: NSObject {
         isClosing = false
         isTransitioning = false
         wantsPopoverShown = false
+        removeEventMonitors()
         popover.window.alphaValue = 1
         popover.window.ignoresMouseEvents = false
         logger.info("Popover did close")
@@ -283,46 +293,62 @@ final class StatusBarController: NSObject {
     }
 
     private func installEventMonitors() {
-        localEventMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
-        ) { [weak self] event in
-            guard let self, self.popover.isShown else { return event }
-            if event.type == .keyDown {
-                guard event.keyCode == 53 else { return event }
-                // Modal cancellation owns Escape even with the popover behind it.
-                switch PopoverEscapeRouting.action(
-                    isPopoverWindow: event.window === self.popover.window,
-                    hasModalWindow: NSApp.modalWindow != nil,
-                    isRecording: self.interactions?.shortcuts.isRecording == true,
-                    hasModifiers: !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
-                ) {
-                case .passThrough: return event
-                case .cancelRecording:
-                    self.interactions?.cancelRecording()
-                    return nil
-                case .closePopover:
-                    self.closePopover(reason: "Escape")
-                    return nil
+        if localEventMonitor == nil {
+            localEventMonitor = NSEvent.addLocalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]
+            ) { [weak self] event in
+                guard let self, self.popover.isShown else { return event }
+                if event.type == .keyDown {
+                    guard event.keyCode == 53 else { return event }
+                    // Modal cancellation owns Escape even with the popover behind it.
+                    switch PopoverEscapeRouting.action(
+                        isPopoverWindow: event.window === self.popover.window,
+                        hasModalWindow: NSApp.modalWindow != nil,
+                        isRecording: self.interactions?.shortcuts.isRecording == true,
+                        hasModifiers: !event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+                    ) {
+                    case .passThrough: return event
+                    case .cancelRecording:
+                        self.interactions?.cancelRecording()
+                        return nil
+                    case .closePopover:
+                        self.closePopover(reason: "Escape")
+                        return nil
+                    }
                 }
-            }
 
-            // Let the status button action handle its own complete click.
-            if self.deletionPresenter.owns(event.window) { return event }
-            if self.isPointerOverStatusButton {
+                // Let the status button action handle its own complete click.
+                if self.deletionPresenter.owns(event.window) { return event }
+                if self.isPointerOverStatusButton {
+                    return event
+                }
+                if event.window !== self.popover.window {
+                    self.closePopover(reason: "local outside click")
+                }
                 return event
             }
-            if event.window !== self.popover.window {
-                self.closePopover(reason: "local outside click")
-            }
-            return event
         }
 
-        // Mouse-only observation does not require Accessibility permission.
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        ) { [weak self] _ in
-            guard let self, !self.isPointerOverStatusButton else { return }
-            self.closePopover(reason: "global outside click")
+        if globalMouseMonitor == nil {
+            // Mouse-only observation does not require Accessibility permission.
+            // Installed only while the panel is visible to avoid idle system-wide wakeups.
+            globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(
+                matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+            ) { [weak self] _ in
+                guard let self, self.popover.isShown, !self.isPointerOverStatusButton else { return }
+                self.closePopover(reason: "global outside click")
+            }
+        }
+    }
+
+    private func removeEventMonitors() {
+        if let localEventMonitor {
+            NSEvent.removeMonitor(localEventMonitor)
+            self.localEventMonitor = nil
+        }
+        if let globalMouseMonitor {
+            NSEvent.removeMonitor(globalMouseMonitor)
+            self.globalMouseMonitor = nil
         }
     }
 
@@ -413,16 +439,32 @@ final class StatusBarController: NSObject {
             device: current, state: current.flatMap { volume?.state(for: $0.id) },
             isPaused: volume?.isPaused == true, isClosed: volume?.isClosed == true
         )
-        statusItem.button?.image = StatusBarImageRenderer.image(
-            deviceIcon: current?.icon ?? .fallback, content: presentation.content,
+        let imageKey = StatusImageKey(
+            deviceIcon: current?.icon ?? .fallback,
+            content: presentation.content,
             hasWarning: warningMessage != nil,
             increasedContrast: NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast
         )
+        if lastStatusImageKey != imageKey {
+            lastStatusImageKey = imageKey
+            #if DEBUG
+            statusImageRenderCount += 1
+            #endif
+            statusItem.button?.image = StatusBarImageRenderer.image(
+                deviceIcon: imageKey.deviceIcon, content: imageKey.content,
+                hasWarning: imageKey.hasWarning,
+                increasedContrast: imageKey.increasedContrast
+            )
+        }
         let output = current?.name ?? String(localized: "ui.status.unconfirmed", defaultValue: "Current output is not yet confirmed")
-        statusItem.button?.toolTip = [output, presentation.help, warningMessage].compactMap { $0 }.joined(separator: "\n")
-        statusItem.button?.setAccessibilityValue(presentation.help)
-        statusItem.button?.setAccessibilityLabel(warningMessage == nil
-            ? String(localized: "ui.status.output", defaultValue: "ToneHop, \(output)")
-            : String(localized: "ui.status.output_warning", defaultValue: "ToneHop, \(output), open to view the message"))
+        let metadataKey = StatusMetadataKey(outputName: output, help: presentation.help, warningMessage: warningMessage)
+        if lastStatusMetadataKey != metadataKey {
+            lastStatusMetadataKey = metadataKey
+            statusItem.button?.toolTip = [output, presentation.help, warningMessage].compactMap { $0 }.joined(separator: "\n")
+            statusItem.button?.setAccessibilityValue(presentation.help)
+            statusItem.button?.setAccessibilityLabel(warningMessage == nil
+                ? String(localized: "ui.status.output", defaultValue: "ToneHop, \(output)")
+                : String(localized: "ui.status.output_warning", defaultValue: "ToneHop, \(output), open to view the message"))
+        }
     }
 }

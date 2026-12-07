@@ -79,14 +79,11 @@ struct DeviceVolumeView: View {
     /// An absent value is not a zero-volume result. Unsupported targets have
     /// explanatory text and a placeholder; confirmed zero retains its track and percentage.
     static func showsTrack(state: AudioVolumeRowState?) -> Bool {
-        guard let state, state.value != nil,
-              state.snapshot?.capability.issue != .unsupported else { return false }
-        return true
+        state?.showsTrack == true
     }
 
     static func hasHint(deviceID: String, store: AudioVolumeStore?) -> Bool {
-        guard let state = store?.state(for: deviceID), showsTrack(state: state) else { return false }
-        return state.issue != nil || state.isMuted
+        store?.hintDeviceIDs.contains(deviceID) == true
     }
 
     private static func isFailure(_ issue: AudioVolumeIssue?) -> Bool {

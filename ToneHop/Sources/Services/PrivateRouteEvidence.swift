@@ -52,6 +52,7 @@ struct ExistingSystemStreamRecovery: Sendable, Equatable {
 /// capability evidence. Failed reads never inherit the preceding read's values.
 enum PrivateRouteReadOutcome: Sendable, Equatable {
     case succeeded
+    case paused
     case partial
     case failed
 }
@@ -171,6 +172,9 @@ struct AVRouteDiscoveryEvidence: Sendable, Equatable {
     var bindingIdentity = RouteBindingIdentityEvidence()
     var discovery: AudioDiscoverySourceInventory = .unconfirmed
 
+    static let paused = Self(routes: [], elapsed: 0, issue: nil,
+                             diagnostics: "AVRouting: paused", outcome: .paused)
+
     static func failed(_ error: any Error) -> Self {
         Self(routes: [], elapsed: 0, issue: error.localizedDescription,
              diagnostics: "AVRouting error: \(error)", outcome: .failed)
@@ -186,6 +190,9 @@ struct EndpointDiscoveryEvidence: Sendable, Equatable {
     var avIdentityEvidence: [String: EndpointAVIdentityEvidence] = [:]
     var bindingIdentity = RouteBindingIdentityEvidence()
     var discovery: AudioDiscoverySourceInventory = .unconfirmed
+
+    static let paused = Self(routes: [], elapsed: 0, warning: nil,
+                             diagnostics: "FigEndpointManager: paused", outcome: .paused)
 
     static func failed(_ error: any Error) -> Self {
         Self(routes: [], elapsed: 0, warning: nil,

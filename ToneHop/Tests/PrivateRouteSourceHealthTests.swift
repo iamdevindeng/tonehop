@@ -123,6 +123,27 @@ final class PrivateRouteSourceHealthTests: XCTestCase {
         XCTAssertEqual(result.routes.map(\.identifier), ["receiver"])
     }
 
+    func testPausedDiscoveryProducesNoWarningAndStillSurfacesOtherSourceFailures() {
+        let pausedHealthy = PrivateRouteCatalog.merge(
+            av: .paused, endpoints: .paused,
+            selection: PrivateRouteSnapshotAdapter.systemSelection(["selection": NSNull(), "isUnselectedConfirmed": true]),
+            retained: PrivateRouteSnapshotAdapter.retainedSystemRoute(["sessionReadSucceeded": true]))
+        XCTAssertNil(pausedHealthy.warning)
+        XCTAssertEqual(pausedHealthy.sourceHealth?.avDiscovery, .paused)
+        XCTAssertEqual(pausedHealthy.sourceHealth?.endpointDiscovery, .paused)
+
+        let pausedWithRetainedFailure = PrivateRouteCatalog.merge(
+            av: .paused, endpoints: .paused,
+            selection: PrivateRouteSnapshotAdapter.systemSelection(["selection": NSNull(), "isUnselectedConfirmed": true]),
+            retained: PrivateRouteSnapshotAdapter.retainedSystemRoute(["sessionReadSucceeded": false]))
+        XCTAssertEqual(pausedWithRetainedFailure.sourceHealth?.avDiscovery, .paused)
+        XCTAssertEqual(pausedWithRetainedFailure.sourceHealth?.endpointDiscovery, .paused)
+        XCTAssertEqual(pausedWithRetainedFailure.sourceHealth?.retainedRoute, .failed)
+        XCTAssertTrue(pausedWithRetainedFailure.warning?.contains(expectedLocalized("receiver switching capability", "接收器切换能力")) == true)
+        XCTAssertFalse(pausedWithRetainedFailure.warning?.contains(expectedLocalized("network device discovery", "网络设备发现")) == true)
+        XCTAssertFalse(pausedWithRetainedFailure.warning?.contains(expectedLocalized("receiver discovery", "接收器发现")) == true)
+    }
+
     private func catalog(endpoints: EndpointDiscoveryEvidence? = nil,
                          retained: RetainedSystemRouteEvidence? = nil) -> PrivateRouteSnapshot {
         PrivateRouteCatalog.merge(

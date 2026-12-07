@@ -6,7 +6,8 @@ import Foundation
 /// the same unselected receiver and explicitly rule out device restrictions.
 enum PrivateRouteCatalog {
     static func merge(av: AVRouteDiscoveryEvidence, endpoints: EndpointDiscoveryEvidence,
-                      selection: SystemSelectionEvidence, retained: RetainedSystemRouteEvidence) -> PrivateRouteSnapshot {
+                      selection: SystemSelectionEvidence, retained: RetainedSystemRouteEvidence,
+                      cachedIcons: [String: AudioDeviceIcon] = [:]) -> PrivateRouteSnapshot {
         // AV and endpoint discovery can describe devices, but only the strict
         // SystemAudio readback may mark one as selected in the merged catalog.
         var routes = av.routes.map(discoveredRoute)
@@ -29,7 +30,7 @@ enum PrivateRouteCatalog {
         routes = ExistingSystemStreamAssociation.applying(retained.existingStreamAssociation, to: routes)
         routes = supplementExistingStreamRecovery(routes, av: av, endpoints: endpoints,
                                                    selection: selection, retained: retained)
-        routes = applyingDeviceIcons(to: routes, av: av, endpoints: endpoints)
+        routes = applyingDeviceIcons(to: routes, av: av, endpoints: endpoints, cachedIcons: cachedIcons)
         let hasUnavailableReceiver = routes.contains { $0.transportKind == .airplay && !$0.canSelect && !$0.isSelected }
         let issue = hasUnavailableReceiver ?
             (retained.capability?.reason ?? RetainedRouteCapability.preparationHint) : ""
@@ -82,21 +83,33 @@ enum PrivateRouteCatalog {
     /// A strict selected route replaces discovery's capability/selection fields,
     /// then receives optional presentation metadata by the same complete receiver
     /// identity. Conflicting symbols or raw identity conflicts always fall back.
+    /// While both discovery sources are intentionally paused, previously confirmed
+    /// symbols may remain visible without granting discovery or routing capability.
     private static func applyingDeviceIcons(to routes: [PrivateAudioRoute], av: AVRouteDiscoveryEvidence,
-                                           endpoints: EndpointDiscoveryEvidence) -> [PrivateAudioRoute] {
+                                           endpoints: EndpointDiscoveryEvidence,
+                                           cachedIcons: [String: AudioDeviceIcon]) -> [PrivateAudioRoute] {
         let samples = av.routes + endpoints.routes
         let icons = Dictionary(grouping: samples, by: \.identifier)
         let conflicts = av.bindingIdentity.conflicted.union(endpoints.bindingIdentity.conflicted)
             .union(av.discovery.conflictedIdentifiers).union(endpoints.discovery.conflictedIdentifiers)
+        let allowCachedIcons = av.outcome == .paused && endpoints.outcome == .paused
         return routes.map { route in
             var result = route
             let candidates = icons[route.identifier, default: []].map(\.icon).filter { $0.source == .systemSymbol }
-            guard !conflicts.contains(route.identifier),
-                  Set(candidates.map(\.symbolName)).count == 1, let icon = candidates.first else {
+            guard !conflicts.contains(route.identifier) else {
                 result.icon = .fallback
                 return result
             }
-            result.icon = icon
+            if Set(candidates.map(\.symbolName)).count == 1, let icon = candidates.first {
+                result.icon = icon
+                return result
+            }
+            if allowCachedIcons, candidates.isEmpty,
+               let cached = cachedIcons[route.identifier], cached.source == .systemSymbol {
+                result.icon = cached
+                return result
+            }
+            result.icon = .fallback
             return result
         }
     }

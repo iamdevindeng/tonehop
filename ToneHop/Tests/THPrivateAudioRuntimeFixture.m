@@ -22,7 +22,7 @@ typedef void (*THFixtureCallback)(CFTypeRef, CFTypeRef, uint64_t, uint64_t, SInt
 @property(nonatomic, copy) void (^addCompletion)(void);
 @property(nonatomic, copy) void (^removeCompletion)(void);
 @property(nonatomic) NSTimeInterval time;
-@property(nonatomic) NSUInteger sessionGeneration;
+@property(nonatomic) NSUInteger sessionGeneration, leafGeneration;
 - (id)readObject:(CFTypeRef)object key:(NSString *)key;
 - (NSDictionary *)handle:(NSString *)kind identifier:(NSString *)identifier;
 - (SInt32)aggregate:(CFTypeRef)aggregate leaf:(CFTypeRef)leaf add:(BOOL)add callback:(THFixtureCallback)callback refcon:(void *)refcon;
@@ -199,9 +199,10 @@ typedef struct OpaqueFigEndpoint *THFixtureFigEndpoint;
     return self;
 }
 - (NSDictionary *)handle:(NSString *)kind identifier:(NSString *)identifier {
-    NSString *key = [NSString stringWithFormat:@"%lu:%@:%@", (unsigned long)self.sessionGeneration, kind, identifier];
+    NSUInteger leafGen = [kind isEqual:@"leaf"] ? self.leafGeneration : 0;
+    NSString *key = [NSString stringWithFormat:@"%lu:%lu:%@:%@", (unsigned long)self.sessionGeneration, (unsigned long)leafGen, kind, identifier];
     if (!_handles[key]) _handles[key] = @{@"kind":kind, @"identifier":identifier, @"generation":@(self.sessionGeneration),
-        @"environment":[NSValue valueWithPointer:(__bridge const void *)self]};
+        @"leafGeneration":@(leafGen), @"environment":[NSValue valueWithPointer:(__bridge const void *)self]};
     return _handles[key];
 }
 - (SInt32)copyContext:(CFAllocatorRef)allocator options:(CFDictionaryRef)options output:(CFTypeRef *)output {
@@ -368,7 +369,8 @@ typedef struct OpaqueFigEndpoint *THFixtureFigEndpoint;
 - (SInt32)aggregate:(CFTypeRef)aggregate leaf:(CFTypeRef)leaf add:(BOOL)add callback:(THFixtureCallback)callback refcon:(void *)refcon {
     NSString *aggregateID = [(__bridge NSDictionary *)aggregate objectForKey:@"identifier"];
     NSString *receiver = [(__bridge NSDictionary *)leaf objectForKey:@"identifier"];
-    SInt32 status = add ? self.addStatus : self.removeStatus;
+    SInt32 status = add ? (self.onAddLeaf ? self.onAddLeaf(leaf) : self.addStatus) : self.removeStatus;
+    if (!add && self.onRemoveLeaf) self.onRemoveLeaf(leaf);
     if (add) { self.adds++; if (!status) [self setAggregate:aggregateID receiver:receiver streams:self.omitAddStream ? @[] : @[@"stream-A"]]; }
     else { self.removes++; if (!status) [self setAggregate:aggregateID receiver:nil streams:@[]]; }
     BOOL mismatch = add ? self.mismatchAdd : self.mismatchRemove;
@@ -389,6 +391,7 @@ typedef struct OpaqueFigEndpoint *THFixtureFigEndpoint;
 - (BOOL)addCallbackPending { return self.addCompletion != nil; }
 - (BOOL)removeCallbackPending { return self.removeCompletion != nil; }
 - (void)rotateSystemSession { self.sessionGeneration++; }
+- (void)rotateDiscoveredEndpoints { self.leafGeneration++; }
 - (void)advanceTime:(NSTimeInterval)seconds { self.time += seconds; }
 - (void)completeAdd { void (^callback)(void) = self.addCompletion; self.addCompletion = nil; if (callback) callback(); }
 - (void)completeRemove { void (^callback)(void) = self.removeCompletion; self.removeCompletion = nil; if (callback) callback(); }

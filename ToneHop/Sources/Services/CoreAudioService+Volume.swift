@@ -59,11 +59,19 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
         try checkVolumeRunning()
         let lease = try volumeServiceLease(for: target)
         return try await AudioServiceOperation.$lease.withValue(lease) {
-            try await AudioVolumeTransaction.run(value: value, target: target, permit: permit, access: self)
+            try await AudioVolumeTransaction.run(value: value, target: target, permit: permit, access: self,
+                                                 timeout: volumeTransactionTimeout, interval: volumeTransactionInterval)
         }
     }
 
     func inspectVolume(for target: AudioVolumeTarget, expectation: AudioVolumeWriteExpectation? = nil) throws -> AudioVolumeInspection {
+        try inspectVolumeDetail(for: target, expectation: expectation).inspection
+    }
+
+    private func inspectVolumeDetail(
+        for target: AudioVolumeTarget,
+        expectation: AudioVolumeWriteExpectation? = nil
+    ) throws -> (inspection: AudioVolumeInspection, muteEvidence: Result<MuteEvidence, any Error>) {
         try Task.checkCancellation()
         try checkVolumeRunning()
         let lease = try volumeServiceLease(for: target)
@@ -71,10 +79,13 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
         let main = try volumeFloat(object, selector: kAudioDevicePropertyVolumeScalar)
         var virtualMain: AudioVolumePropertyEvidence?
         var channels: [UInt32: AudioVolumePropertyEvidence] = [:]
+        var prefetchedElements: [UInt32]?
         if main == nil {
             virtualMain = try volumeFloat(object, selector: kAudioHardwareServiceDeviceProperty_VirtualMainVolume)
             if virtualMain == nil {
-                for element in try volumeOutputElements(object) {
+                let elements = try volumeOutputElements(object)
+                prefetchedElements = elements
+                for element in elements {
                     channels[element] = try volumeFloat(object, selector: kAudioDevicePropertyVolumeScalar, element: element)
                 }
             }
@@ -82,7 +93,6 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
         var (value, capability) = AudioVolumeCapabilityPolicy.choose(main: main, virtualMain: virtualMain, channels: channels)
         var actualDecibels: Float?
         if let expectation, let equivalent = expectation.equivalent {
-            try validateVolumeExpectation(expectation, object: object)
             let firstDecibels = try? volumeIO.decibels(object)
             guard let firstScalar = main,
                   let lastScalar = try volumeFloat(object, selector: kAudioDevicePropertyVolumeScalar) else {
@@ -103,12 +113,20 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
         }
         // Keep mute observation after the extra conversion/scalar/dB reads so
         // the returned joint state does not reuse an earlier mute value.
-        let (mute, canUnmute) = volumeMute(object)
+        let muteResult = Result { try volumeMuteEvidence(object, prefetchedElements: prefetchedElements) }
+        let (mute, canUnmute): (AudioVolumeMuteState, Bool)
+        switch muteResult {
+        case let .success(evidence): (mute, canUnmute) = (evidence.state, evidence.canUnmute)
+        case .failure: (mute, canUnmute) = (.unknown, false)
+        }
         // Detect removal/replacement during a compound property read.
         guard try volumeObject(uid: target.uid) == object else { throw AudioVolumeIssue.identityChanged }
         try lease?.check()
-        return AudioVolumeInspection(objectID: object, snapshot: AudioVolumeSnapshot(target: target, value: value,
-            capability: capability, mute: mute, canUnmute: canUnmute), decibels: actualDecibels)
+        return (
+            AudioVolumeInspection(objectID: object, snapshot: AudioVolumeSnapshot(target: target, value: value,
+                capability: capability, mute: mute, canUnmute: canUnmute), decibels: actualDecibels),
+            muteResult
+        )
     }
 
     func prepareWriteExpectation(_ value: Float, for target: AudioVolumeTarget,
@@ -180,7 +198,8 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
             guard initial.canUnmute else { throw AudioVolumeIssue.stillMuted }
         }
         for element in initial.controls.keys.sorted() where initial.controls[element]?.value == 1 {
-            let live = try inspectVolume(for: target, expectation: expectation.write)
+            let detail = try inspectVolumeDetail(for: target, expectation: expectation.write)
+            let live = detail.inspection
             guard live.objectID == expectedObject else { throw AudioVolumeIssue.identityChanged }
             switch expectation {
             case let .confirmedVolume(write):
@@ -194,7 +213,7 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
                 guard live.snapshot.mute.isAudiblyMuted else { throw AudioVolumeIssue.unconfirmed }
                 guard live.snapshot.canUnmute else { throw AudioVolumeIssue.stillMuted }
             }
-            let mute = try volumeMuteEvidence(expectedObject)
+            let mute = try detail.muteEvidence.get()
             guard mute.elements == initial.elements, mute.controls.keys.sorted() == initial.controls.keys.sorted() else {
                 throw AudioVolumeIssue.identityChanged
             }
@@ -204,8 +223,6 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
             }
             guard mute.canUnmute || !mute.state.isAudiblyMuted else { throw AudioVolumeIssue.stillMuted }
             guard mute.controls[element]?.value == 1 else { continue }
-            try validateVolumeExpectation(expectation.write, object: expectedObject)
-            guard try volumeObject(uid: target.uid) == expectedObject else { throw AudioVolumeIssue.identityChanged }
             let status = try submitVolumeMutation(permit: permit, serviceLease: lease) {
                 volumeIO.setMute(expectedObject, element: element, value: 0)
             }
@@ -306,7 +323,8 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
 
     private func validateVolumeExpectation(_ expectation: AudioVolumeWriteExpectation, object: AudioObjectID) throws {
         guard let equivalent = expectation.equivalent else { return }
-        guard volumeEquivalentTarget(object: object, requested: expectation.requestedScalar) == equivalent else {
+        guard let live = try? volumeConversionCandidate(object: object, requested: expectation.requestedScalar),
+              live == equivalent else {
             // A prepared mapping never changes under an existing request. It
             // must not be downgraded to recovery or replaced after a side effect.
             throw AudioVolumeIssue.unconfirmed
@@ -339,13 +357,6 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
         return AudioVolumeEquivalentTarget(scalar: scalar, decibels: decibels, range: range)
     }
 
-    private func volumeMute(_ object: AudioObjectID) -> (AudioVolumeMuteState, Bool) {
-        do {
-            let evidence = try volumeMuteEvidence(object)
-            return (evidence.state, evidence.canUnmute)
-        } catch { return (.unknown, false) }
-    }
-
     private struct MuteEvidence {
         let elements: [UInt32]
         let controls: [UInt32: AudioVolumeMuteEvidence]
@@ -361,8 +372,8 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
         }
     }
 
-    private func volumeMuteEvidence(_ object: AudioObjectID) throws -> MuteEvidence {
-        let elements = try volumeOutputElements(object).sorted()
+    private func volumeMuteEvidence(_ object: AudioObjectID, prefetchedElements: [UInt32]? = nil) throws -> MuteEvidence {
+        let elements = try (prefetchedElements ?? volumeOutputElements(object)).sorted()
         guard !elements.isEmpty, Set(elements).count == elements.count, !elements.contains(0) else {
             throw AudioVolumeIssue.invalidReadback
         }
@@ -373,7 +384,6 @@ extension CoreAudioService: AudioVolumeProviding, AudioVolumeTransactionAccess {
                 controls[element] = evidence
             }
         }
-        guard try volumeOutputElements(object).sorted() == elements else { throw AudioVolumeIssue.identityChanged }
         return MuteEvidence(elements: elements, controls: controls)
     }
 

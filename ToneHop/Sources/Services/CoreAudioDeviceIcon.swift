@@ -44,7 +44,13 @@ enum CoreAudioDeviceIcon {
                                modelIdentifier: modelIdentifier, imageFileURL: imageFileURL)
     }
 
+    private static let cachedHostModelIdentifier: String? = readHostModelIdentifier()
+
     static func currentHostModelIdentifier() -> String? {
+        cachedHostModelIdentifier
+    }
+
+    private static func readHostModelIdentifier() -> String? {
         var size = 0
         guard sysctlbyname("hw.model", nil, &size, nil, 0) == 0, size > 1, size < 1024 else { return nil }
         var bytes = [CChar](repeating: 0, count: size)

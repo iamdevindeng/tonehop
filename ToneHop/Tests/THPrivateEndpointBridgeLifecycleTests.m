@@ -118,15 +118,91 @@
     XCTAssertNil(weakBridge); XCTAssertEqual(runtime.managerReleases, 1u);
     XCTAssertEqualObjects(runtime.modes, (@[@"kFigEndpointManagerDiscoveryMode_DetailedDiscovery"]));
 }
-- (void)testRestartAfterReleaseCreatesFreshManagerAndRequestsDetailedAgain {
+- (void)testPauseReleasesManagerWithoutRawNonePreventsLazyReadAndAllowsResume {
     THPrivateAudioRuntimeFixture *runtime = [[THPrivateAudioRuntimeFixture alloc] initFixture];
     THPrivateEndpointBridge *bridge = [self startedBridge:runtime];
-    [bridge stop]; XCTAssertTrue([bridge startWithError:NULL]);
-    XCTAssertEqual(runtime.managerCopies, 2u); XCTAssertEqual(runtime.managerReleases, 1u);
+    [bridge pause];
+    NSDictionary *pausedDiagnostics = bridge.diagnostics;
+    XCTAssertEqualObjects(pausedDiagnostics[@"active"], @NO);
+    XCTAssertEqualObjects(pausedDiagnostics[@"mode"], @"paused");
+    XCTAssertEqualObjects(pausedDiagnostics[@"stopAction"], @"pausedReference");
+    XCTAssertEqualObjects(pausedDiagnostics[@"stopStatus"], NSNull.null);
+    XCTAssertEqual(runtime.managerCopies, 1u);
+    XCTAssertEqual(runtime.managerReleases, 1u);
+    XCTAssertEqualObjects(runtime.modes, (@[@"kFigEndpointManagerDiscoveryMode_DetailedDiscovery"]));
+
+    [bridge pause]; // Idempotent while already paused.
+    XCTAssertEqualObjects(bridge.diagnostics, pausedDiagnostics);
+    XCTAssertEqual(runtime.managerReleases, 1u);
+
+    NSError *error = nil;
+    XCTAssertNil([bridge availableEndpointReferencesWithError:&error]);
+    XCTAssertEqual(error.code, 9);
+    XCTAssertEqual(runtime.managerCopies, 1u, @"A paused reference read must not lazily wake Detailed discovery.");
+    XCTAssertEqual(runtime.modes.count, 1u);
+
+    error = nil;
+    XCTAssertTrue([bridge startWithError:&error]);
+    XCTAssertNil(error);
+    XCTAssertEqual(runtime.managerCopies, 2u);
+    XCTAssertEqual(runtime.managerReleases, 1u);
     XCTAssertEqualObjects(bridge.diagnostics[@"active"], @YES);
+    XCTAssertEqualObjects(bridge.diagnostics[@"mode"], @"DetailedDiscovery");
     XCTAssertEqualObjects(bridge.diagnostics[@"stopAction"], NSNull.null);
-    XCTAssertEqual(runtime.modes.count, 2u); [bridge stop];
-    [self assertReleased:bridge]; XCTAssertEqual(runtime.managerReleases, 2u);
+    XCTAssertEqualObjects(runtime.modes, (@[@"kFigEndpointManagerDiscoveryMode_DetailedDiscovery",
+                                            @"kFigEndpointManagerDiscoveryMode_DetailedDiscovery"]));
+    XCTAssertEqual([bridge availableEndpointReferencesWithError:NULL].count, 2u);
+
+    [bridge stop];
+    [self assertReleased:bridge];
+    XCTAssertEqual(runtime.managerReleases, 2u);
+    XCTAssertEqual(runtime.modes.count, 2u);
+}
+
+- (void)testStopIsPermanentAndRejectsStartSnapshotAndReferenceReads {
+    THPrivateAudioRuntimeFixture *runtime = [[THPrivateAudioRuntimeFixture alloc] initFixture];
+    THPrivateEndpointBridge *bridge = [self startedBridge:runtime];
+    [bridge stop];
+    [self assertReleased:bridge];
+
+    NSError *error = nil;
+    XCTAssertFalse([bridge startWithError:&error]);
+    XCTAssertEqual(error.code, 9);
+    error = nil;
+    XCTAssertNil([bridge snapshotWithError:&error]);
+    XCTAssertEqual(error.code, 9);
+    error = nil;
+    XCTAssertNil([bridge availableEndpointReferencesWithError:&error]);
+    XCTAssertEqual(error.code, 9);
+    [bridge pause];
+    [self assertReleased:bridge];
+    XCTAssertEqual(runtime.managerCopies, 1u);
+    XCTAssertEqual(runtime.managerReleases, 1u);
+    XCTAssertEqualObjects(runtime.modes, (@[@"kFigEndpointManagerDiscoveryMode_DetailedDiscovery"]));
+}
+
+- (void)testPauseBeforeStartAndStopAfterPauseAreSafeAndPermanent {
+    THPrivateAudioRuntimeFixture *runtime = [[THPrivateAudioRuntimeFixture alloc] initFixture];
+    THPrivateEndpointBridge *bridge = [[THPrivateEndpointBridge alloc] initWithRuntime:runtime
+        performIfRunning:^BOOL(void (^operation)(void)) { operation(); return YES; }];
+    [bridge pause];
+    XCTAssertEqualObjects(bridge.diagnostics[@"active"], @NO);
+    XCTAssertEqual(runtime.managerCopies, 0u);
+    XCTAssertEqual(runtime.managerReleases, 0u);
+    XCTAssertEqual(runtime.modes.count, 0u);
+
+    XCTAssertTrue([bridge startWithError:NULL]);
+    [bridge pause];
+    [bridge stop];
+    [self assertReleased:bridge];
+    XCTAssertEqual(runtime.managerCopies, 1u);
+    XCTAssertEqual(runtime.managerReleases, 1u);
+    XCTAssertEqualObjects(runtime.modes, (@[@"kFigEndpointManagerDiscoveryMode_DetailedDiscovery"]));
+
+    NSError *error = nil;
+    XCTAssertFalse([bridge startWithError:&error]);
+    XCTAssertEqual(error.code, 9);
+    XCTAssertEqual(runtime.managerCopies, 1u);
 }
 - (void)testFailedDetailedRequestReleasesWithoutCompensatingNone {
     THPrivateAudioRuntimeFixture *runtime = [[THPrivateAudioRuntimeFixture alloc] initFixture]; runtime.modeStatus = -16155;

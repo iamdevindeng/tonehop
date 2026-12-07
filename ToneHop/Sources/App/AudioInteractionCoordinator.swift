@@ -23,7 +23,7 @@ final class AudioInteractionCoordinator: NSObject {
         audio.onCatalogChange = { [weak self] devices, bindings in
             guard let self else { return }
             self.shortcuts.updateDevices(devices, discovery: self.audio.discoveryInventory)
-            self.volume.updateBindings(bindings)
+            self.volume.updateBindings(bindings, activeDeviceID: self.audio.currentDeviceID)
         }
         audio.onSelectionResult = { [weak self] result in
             guard let self, self.shortcuts.handleSelectionResult(result) else { return }
@@ -46,7 +46,7 @@ final class AudioInteractionCoordinator: NSObject {
         guard !closed else { return }
         shortcuts.updateDevices(audio.devices, discovery: audio.discoveryInventory)
         shortcuts.start()
-        volume.updateBindings(audio.volumeBindings)
+        volume.updateBindings(audio.volumeBindings, activeDeviceID: audio.currentDeviceID)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(willSleep),
             name: NSWorkspace.willSleepNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(didWake),
@@ -102,12 +102,14 @@ final class AudioInteractionCoordinator: NSObject {
 
     @objc private func willSleep() {
         guard !closed else { return }
+        audio.setDiscoverySuspendedForSleep(true)
         shortcuts.setSuspended(.sleep, true)
         setVolumePaused(.sleep, true)
     }
 
     @objc private func didWake() {
         guard !closed else { return }
+        audio.setDiscoverySuspendedForSleep(false)
         audio.refresh()
         shortcuts.setSuspended(.sleep, false)
         setVolumePaused(.sleep, false)

@@ -9,8 +9,9 @@ struct AudioCatalog {
     /// with a second selectable device. Keep the receiver's stable identity and
     /// routing capability; HAL writability does not prove private-route support.
     /// Names, apparent uniqueness on this network, and UUID prefixes are not identity.
-    static func merge(hal: CoreAudioSnapshot, routes: PrivateRouteSnapshot) -> AudioCatalog {
-        let discovery = AudioDiscoveryInventory.merge(hal: hal, routes: routes)
+    static func merge(hal: CoreAudioSnapshot, routes: PrivateRouteSnapshot,
+                      discovery precomputedDiscovery: AudioDiscoveryInventory? = nil) -> AudioCatalog {
+        let discovery = precomputedDiscovery ?? AudioDiscoveryInventory.merge(hal: hal, routes: routes)
         var devices = hal.devices.map { device in
             guard device.transport == .airplay else { return device }
             // A writable transport is not a usable receiver reference. Keep

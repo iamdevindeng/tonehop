@@ -16,6 +16,10 @@ NS_ASSUME_NONNULL_BEGIN
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 - (BOOL)startWithError:(NSError * _Nullable * _Nullable)error NS_SWIFT_NAME(start());
+/// Releases local references without writing the shared manager's discovery mode.
+/// Allows a subsequent start() call to re-acquire the manager and request Detailed.
+/// While paused, availableEndpointReferencesWithError: returns nil without starting discovery.
+- (void)pause;
 /// Returns { endpoints: [raw rows], diagnostics: dictionary, elapsed: seconds }.
 /// Raw rows retain duplicate identifiers. Missing/invalid properties are NSNull;
 /// propertyStatus explains each read. streamUIDs are endpoint stream identifiers,
@@ -35,7 +39,8 @@ NS_ASSUME_NONNULL_BEGIN
 /// Callers must retain a chosen object before releasing the returned array.
 - (nullable NSArray *)availableEndpointReferencesWithError:(NSError * _Nullable * _Nullable)error
     NS_SWIFT_UNAVAILABLE("Endpoint references remain on the audio executor.");
-/// Releases local references without writing the shared manager's discovery mode.
+/// Permanent shutdown. Releases local references without writing the shared manager's
+/// discovery mode, and rejects subsequent start/snapshot/reference reads with error 9.
 /// The owner remains responsible for stopping its scoped AV discovery session.
 - (void)stop;
 /// Records local release after stop; stopStatus stays null because no mode write

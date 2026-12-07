@@ -337,4 +337,84 @@ typedef struct OpaqueFigEndpoint *THM4FigEndpoint;
         XCTAssertEqual(runtime.halWrites, 0u); XCTAssertEqual(runtime.adds, 0u); XCTAssertEqual(runtime.removes, 0u);
     }
 }
+
+static SInt32 THCacheTestCopyProperty(CFTypeRef object, CFStringRef key, CFAllocatorRef allocator, CFTypeRef *output) {
+    (void)object; (void)allocator;
+    *output = CFRetain(key);
+    return 0;
+}
+static const void * const *THCacheTestVTable(CFTypeRef object) {
+    (void)object;
+    static const void * const base[] = {NULL, NULL, NULL, NULL, NULL, NULL, THCacheTestCopyProperty};
+    static const void * const table[] = {NULL, base};
+    return table;
+}
+static CFTypeID THCacheTestTypeID(void) { return CFDictionaryGetTypeID(); }
+
+- (void)testRuntimeLookupCachingDeduplicatesKeysSymbolsClassesAndVTableChecks {
+    __block NSUInteger keyCallsA = 0, cmKeyCallsA = 0, symbolCallsA = 0, classCallsA = 0;
+    __block NSUInteger keyCallsB = 0;
+    THPrivateAudioFunctions functions = {0};
+    functions.getVTable = THCacheTestVTable;
+    functions.contextType = THCacheTestTypeID;
+    THPrivateAudioRuntime *runtimeA = [[THPrivateAudioRuntime alloc] initWithFunctions:functions
+        keyResolver:^CFStringRef(const char *name) {
+            keyCallsA++;
+            return strcmp(name, "present") == 0 ? CFSTR("present") : NULL;
+        } coreMediaKeyResolver:^CFStringRef(const char *name) {
+            cmKeyCallsA++;
+            return strcmp(name, "cm_present") == 0 ? CFSTR("cm_present") : NULL;
+        } symbolName:^NSString *(const void *fn) {
+            symbolCallsA++;
+            return fn == THCacheTestCopyProperty ? @"THCacheTestCopyProperty" : @"";
+        } classResolver:^Class(NSString *name) {
+            classCallsA++;
+            return [name isEqualToString:@"NSObject"] ? NSObject.class : Nil;
+        } avRoutingAvailable:YES uptime:^{ return 0.0; } pump:^(NSTimeInterval s, useconds_t u) { (void)s; (void)u; }
+        cachesLookups:YES];
+    THPrivateAudioRuntime *runtimeB = [[THPrivateAudioRuntime alloc] initWithFunctions:functions
+        keyResolver:^CFStringRef(const char *name) {
+            keyCallsB++;
+            return strcmp(name, "present") == 0 ? CFSTR("present_B") : NULL;
+        } coreMediaKeyResolver:^CFStringRef(const char *name) { (void)name; return NULL; }
+        symbolName:^NSString *(const void *fn) { (void)fn; return @""; }
+        classResolver:^Class(NSString *name) { (void)name; return Nil; }
+        avRoutingAvailable:YES uptime:^{ return 0.0; } pump:^(NSTimeInterval s, useconds_t u) { (void)s; (void)u; }
+        cachesLookups:YES];
+
+    NSDictionary *dummy = @{@"k": @"v"};
+    NSMutableDictionary *diag = [NSMutableDictionary dictionary];
+    for (int i = 0; i < 5; i++) {
+        XCTAssertEqualObjects((__bridge id)[runtimeA key:"present"], @"present");
+        XCTAssertTrue([runtimeA key:"missing"] == NULL);
+        XCTAssertEqualObjects((__bridge id)[runtimeA coreMediaKey:"cm_present"], @"cm_present");
+        XCTAssertTrue([runtimeA coreMediaKey:"cm_missing"] == NULL);
+        XCTAssertEqualObjects([runtimeA symbolName:THCacheTestCopyProperty], @"THCacheTestCopyProperty");
+        XCTAssertEqual([runtimeA classNamed:@"NSObject"], NSObject.class);
+        XCTAssertNil([runtimeA classNamed:@"NoSuchClass_ToneHop"]);
+        XCTAssertEqualObjects([runtimeA readProperty:(__bridge CFTypeRef)dummy name:"present" diagnostics:diag recordSuccess:NO], @"present");
+    }
+    XCTAssertEqual(keyCallsA, 2u, @"Positive and negative key lookups must each resolve once.");
+    XCTAssertEqual(cmKeyCallsA, 2u, @"Positive and negative CoreMedia key lookups must each resolve once.");
+    XCTAssertEqual(symbolCallsA, 1u, @"Symbol lookup and CopyProperty vtable check must resolve once.");
+    XCTAssertEqual(classCallsA, 2u, @"Positive and negative class lookups must each resolve once.");
+
+    // Independent runtime instance has its own isolated cache.
+    XCTAssertEqualObjects((__bridge id)[runtimeB key:"present"], @"present_B");
+    XCTAssertEqualObjects((__bridge id)[runtimeB key:"present"], @"present_B");
+    XCTAssertEqual(keyCallsB, 1u);
+}
+
+- (void)testSelectorEncodingCacheMatchesValidAndRejectsWrongABIs {
+    THM4DeviceTraits *valid = [THM4DeviceTraits new];
+    THM4WrongBooleanABI *wrong = [THM4WrongBooleanABI new];
+    for (int i = 0; i < 4; i++) {
+        XCTAssertTrue(THRuntimeTargetMatchesSelector(valid, TH_SEL("isCached"), "B16@0:8"));
+        XCTAssertFalse(THRuntimeTargetMatchesSelector(wrong, TH_SEL("isCached"), "B16@0:8"));
+        XCTAssertTrue(THRuntimeTargetMatchesSelector(THM4DeviceTraits.class, TH_SEL("outputDeviceWithFigEndpoint:"), "@24@0:8^{OpaqueFigEndpoint=}16"));
+        XCTAssertFalse(THRuntimeTargetMatchesSelector(NSObject.class, TH_SEL("outputDeviceWithFigEndpoint:"), "@24@0:8^{OpaqueFigEndpoint=}16"));
+        XCTAssertTrue(THRuntimeClassMatchesInstanceSelector(THM4DeviceTraits.class, TH_SEL("deviceFeatures"), "Q16@0:8"));
+        XCTAssertFalse(THRuntimeClassMatchesInstanceSelector(NSObject.class, TH_SEL("deviceFeatures"), "Q16@0:8"));
+    }
+}
 @end

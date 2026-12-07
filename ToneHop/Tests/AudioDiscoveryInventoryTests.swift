@@ -193,6 +193,29 @@ final class AudioDiscoveryInventoryTests: XCTestCase {
         XCTAssertEqual(inventory.presence(of: .receiver(identifier: "other")), .unconfirmed)
     }
 
+    func testPausedDiscoveryNeverDeclaresUnselectedReceiversMissingWhileSelectedRemainsFound() {
+        let selected = PrivateAudioRoute(identifier: "playing", name: "Playing", uid: "stream", isSelected: true,
+            transportKind: .airplay, selectionCapability: .unavailable)
+        let pausedSelected = PrivateRouteCatalog.merge(av: .paused, endpoints: .paused,
+            selection: .init(route: selected, diagnostics: "strict selected fixture", outcome: .succeeded),
+            retained: emptyRetained())
+        XCTAssertFalse(pausedSelected.discovery.isComplete)
+        XCTAssertEqual(pausedSelected.discovery.presence(of: "playing"), .found)
+        XCTAssertEqual(pausedSelected.discovery.presence(of: "saved-other"), .unconfirmed)
+
+        let pausedUnselected = PrivateRouteCatalog.merge(av: .paused, endpoints: .paused,
+            selection: unselected(), retained: emptyRetained())
+        XCTAssertFalse(pausedUnselected.discovery.isComplete)
+        XCTAssertEqual(pausedUnselected.discovery.presence(of: "saved-other"), .unconfirmed)
+
+        let hal = CoreAudioSnapshot(devices: [], currentDeviceID: nil, systemSoundDeviceID: nil, warnings: [],
+            discovery: .init(observedIdentifiers: ["speakers"], isComplete: true), isOutputInventoryComplete: true)
+        let merged = AudioDiscoveryInventory.merge(hal: hal, routes: pausedUnselected)
+        XCTAssertEqual(merged.presence(of: .receiver(identifier: "saved-other")), .unconfirmed)
+        XCTAssertEqual(merged.presence(of: .hal(uid: "speakers")), .found)
+        XCTAssertEqual(merged.presence(of: .hal(uid: "absent-usb")), .missing)
+    }
+
     private func avRaw(ids: [String] = [], elapsed: Double = 8) -> [String: Any] {
         ["routes": [], "elapsed": elapsed,
          "discoveryIdentity": ["identifiers": ids, "conflictedIdentifiers": [String](), "isComplete": true]]

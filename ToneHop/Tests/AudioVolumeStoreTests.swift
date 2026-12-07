@@ -1,4 +1,6 @@
 import Foundation
+import Observation
+import os
 import XCTest
 @testable import ToneHop
 
@@ -513,7 +515,7 @@ final class AudioVolumeStoreTests: XCTestCase {
         store.updateTargets([first.deviceID: first])
         await store.drain()
         let settled = provider.reads.count
-        try await Task.sleep(for: .seconds(10))
+        try await Task.sleep(for: .milliseconds(250))
         XCTAssertEqual(provider.reads.count, settled, "A hidden panel must not poll bound volumes.")
 
         provider.snapshots[first] = snapshot(first, value: 0.7)
@@ -578,6 +580,117 @@ final class AudioVolumeStoreTests: XCTestCase {
         await waitForState("The replacement listener remains active while hidden") {
             store.state(for: first.deviceID)?.value == 0.6
         }
+        await finish(store, provider)
+    }
+
+    func testContinuousDragReusesValidatedTargetUntilEndEditingAndInvalidatesOnFailure() async {
+        let device = target("speaker")
+        let provider = VolumeStoreProvider(targets: [device])
+        let resolver = VolumeStoreResolver(targets: [device])
+        let store = makeStore(provider, resolver)
+        store.updateTargets([device.deviceID: device])
+        await store.drain()
+
+        store.beginEditing(device.deviceID)
+        for value: Float in [0.3, 0.45, 0.6, 0.75] {
+            store.setVolume(value, for: device.deviceID)
+            await store.drain()
+        }
+        XCTAssertEqual(provider.writes.map(\.value), [0.3, 0.45, 0.6, 0.75])
+        XCTAssertEqual(resolver.calls, [device.deviceID],
+                       "Intermediate continuous drag ticks must reuse the drag's validated target.")
+
+        store.endEditing(device.deviceID)
+        await store.drain()
+        XCTAssertEqual(provider.writes.map(\.value), [0.3, 0.45, 0.6, 0.75, 0.75])
+        XCTAssertEqual(resolver.calls, [device.deviceID, device.deviceID],
+                       "Final drag commit must perform a fresh target resolution.")
+
+        // A mid-drag write failure clears the cached drag target so the next tick re-resolves.
+        store.beginEditing(device.deviceID)
+        store.setVolume(0.5, for: device.deviceID)
+        await store.drain()
+        XCTAssertEqual(resolver.calls.count, 3)
+        provider.writeFailures[device] = .writeFailed(-50)
+        store.setVolume(0.55, for: device.deviceID)
+        await store.drain()
+        XCTAssertEqual(resolver.calls.count, 3)
+        provider.writeFailures[device] = nil
+        store.setVolume(0.6, for: device.deviceID)
+        await store.drain()
+        XCTAssertEqual(resolver.calls.count, 4, "A failed drag write must force fresh resolution on the next tick.")
+        await finish(store, provider)
+    }
+
+    func testHiddenScopedStoreRefreshesOnlyActiveDeviceAndUpdatesOnActiveChange() async {
+        let first = target("first")
+        let second = target("second")
+        let provider = VolumeStoreProvider(targets: [first, second])
+        let resolver = VolumeStoreResolver(targets: [first, second])
+        let store = makeStore(provider, resolver)
+        store.setPollingActive(false)
+        let bindings = [
+            AudioVolumeBinding(deviceID: first.deviceID, target: first),
+            AudioVolumeBinding(deviceID: second.deviceID, target: second),
+        ]
+        store.updateBindings(bindings, activeDeviceID: first.deviceID)
+        await store.drain()
+        XCTAssertEqual(provider.reads.map(\.target), [first],
+                       "Hidden scoped refresh must query only the active device.")
+
+        provider.snapshots[first] = snapshot(first, value: 0.55)
+        provider.snapshots[second] = snapshot(second, value: 0.85)
+        provider.signalChange()
+        await waitForState("active device refreshes on hidden volume callback") {
+            store.state(for: first.deviceID)?.value == 0.55
+        }
+        await store.drain()
+        XCTAssertEqual(provider.reads.map(\.target), [first, first],
+                       "Inactive devices must not be queried on volume callbacks while panel is hidden.")
+        XCTAssertNil(store.state(for: second.deviceID)?.snapshot)
+
+        store.updateBindings(bindings, activeDeviceID: second.deviceID)
+        await store.drain()
+        XCTAssertEqual(store.state(for: second.deviceID)?.value, 0.85,
+                       "Switching activeDeviceID while hidden must immediately read the newly active device.")
+
+        store.setPollingActive(true)
+        await store.drain()
+        XCTAssertEqual(Set(provider.reads.suffix(2).map(\.target)), [first, second],
+                       "Opening the panel must refresh all bound devices.")
+        await finish(store, provider)
+    }
+
+    func testUnchangedBackgroundRefreshEmitsNoObservableRowsMutationsAndHintIDsIgnoreDrafts() async {
+        let device = target("speaker")
+        let provider = VolumeStoreProvider(targets: [device])
+        let resolver = VolumeStoreResolver(targets: [device])
+        let store = makeStore(provider, resolver)
+        store.updateTargets([device.deviceID: device])
+        await store.drain()
+        XCTAssertTrue(store.hintDeviceIDs.isEmpty)
+
+        let rowsChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking { _ = store.rows } onChange: { rowsChanged.withLock { $0 = true } }
+        store.refresh()
+        await store.drain()
+        XCTAssertFalse(rowsChanged.withLock { $0 }, "Unchanged background volume refreshes must not mutate @Observable rows.")
+
+        let hintsChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking { _ = store.hintDeviceIDs } onChange: { hintsChanged.withLock { $0 = true } }
+        store.beginEditing(device.deviceID)
+        store.setVolume(0.42, for: device.deviceID)
+        await store.drain()
+        XCTAssertFalse(hintsChanged.withLock { $0 }, "Slider draftValue changes must not invalidate hintDeviceIDs.")
+
+        provider.snapshots[device] = AudioVolumeSnapshot(target: device, value: 0.42,
+                                                         capability: .writable(.main), mute: .muted, canUnmute: true)
+        store.endEditing(device.deviceID)
+        await store.drain()
+        store.refresh()
+        await store.drain()
+        XCTAssertTrue(hintsChanged.withLock { $0 }, "Transitioning to muted must update hintDeviceIDs.")
+        XCTAssertEqual(store.hintDeviceIDs, [device.deviceID])
         await finish(store, provider)
     }
 

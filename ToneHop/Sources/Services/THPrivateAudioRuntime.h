@@ -1,8 +1,27 @@
 #import <Foundation/Foundation.h>
 #import <CoreAudio/CoreAudio.h>
+#import <objc/runtime.h>
+#import <stdatomic.h>
 #import <unistd.h>
 
 NS_ASSUME_NONNULL_BEGIN
+
+/// Cached selector registration without triggering undeclared-selector warnings.
+#define TH_SEL(name) ({ \
+    static _Atomic(SEL) _th_cached_sel = NULL; \
+    SEL _th_sel = atomic_load_explicit(&_th_cached_sel, memory_order_acquire); \
+    if (!_th_sel) { \
+        _th_sel = sel_registerName(name); \
+        atomic_store_explicit(&_th_cached_sel, _th_sel, memory_order_release); \
+    } \
+    _th_sel; \
+})
+
+/// Thread-safe cached ABI check for an Objective-C class's instance method
+/// encoding. Pass object_getClass(target) (via THRuntimeTargetMatchesSelector)
+/// to check class methods on Class objects or instance methods on instances.
+FOUNDATION_EXPORT BOOL THRuntimeClassMatchesInstanceSelector(Class _Nullable cls, SEL selector, const char *encoding);
+FOUNDATION_EXPORT BOOL THRuntimeTargetMatchesSelector(id _Nullable target, SEL selector, const char *encoding);
 
 /// A synchronous admission boundary. Accepted operations run exactly once;
 /// the gate finishes its registered submission before returning.
@@ -44,7 +63,16 @@ typedef struct {
                    classResolver:(Class _Nullable (^)(NSString *))classResolver
               avRoutingAvailable:(BOOL)avRoutingAvailable
                           uptime:(NSTimeInterval (^)(void))uptime
-                            pump:(void (^)(NSTimeInterval, useconds_t))pump NS_DESIGNATED_INITIALIZER;
+                            pump:(void (^)(NSTimeInterval, useconds_t))pump;
+- (instancetype)initWithFunctions:(THPrivateAudioFunctions)functions
+                     keyResolver:(CFStringRef _Nullable (^)(const char *))keyResolver
+            coreMediaKeyResolver:(CFStringRef _Nullable (^)(const char *))coreMediaKeyResolver
+                    symbolName:(NSString * (^)(const void * _Nullable))symbolName
+                   classResolver:(Class _Nullable (^)(NSString *))classResolver
+              avRoutingAvailable:(BOOL)avRoutingAvailable
+                          uptime:(NSTimeInterval (^)(void))uptime
+                            pump:(void (^)(NSTimeInterval, useconds_t))pump
+                   cachesLookups:(BOOL)cachesLookups NS_DESIGNATED_INITIALIZER;
 - (instancetype)init NS_UNAVAILABLE;
 + (instancetype)new NS_UNAVAILABLE;
 /// Instance entry points for calls lacking an object that identifies a session.

@@ -67,7 +67,7 @@
         // The existing-stream read-only association separately gets a temporary
         // context/manager once per empty observation on its verified OS version.
         NSOperatingSystemVersion version = NSProcessInfo.processInfo.operatingSystemVersion;
-        NSUInteger independentReads = version.majorVersion == 27 && version.minorVersion == 0 && version.patchVersion == 1 ? 3 : 0;
+        NSUInteger independentReads = THRExistingStreamRecoverySupportedOS(version) ? 3 : 0;
         XCTAssertEqual(runtime.contextCopies, contexts + independentReads);
         XCTAssertEqual(runtime.managerCopies, managers + independentReads);
         [self assertNoRouteWrites:runtime];

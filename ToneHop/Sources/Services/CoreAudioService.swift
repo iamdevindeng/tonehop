@@ -161,21 +161,36 @@ actor CoreAudioService: AudioHardwareProviding {
         let token: THVolumeListenerToken
         let delivery: AudioVolumeListenerDelivery
     }
+    private struct CachedDeviceIconKey: Hashable {
+        let objectID: AudioObjectID
+        let uid: String
+        let transportType: UInt32
+        let serviceGeneration: UUID?
+    }
     private let system = AudioObjectID(kAudioObjectSystemObject)
     private nonisolated let shutdownSignal = AudioShutdownSignal()
     nonisolated let serviceEpoch: AudioServiceEpoch? = AudioServiceEpoch()
     private var observerGeneration: UUID?
     private var observers: [DirectoryObserver] = []
+    private var cachedIconDeviceIDs: [AudioObjectID] = []
+    private var cachedIconGeneration: UUID?
+    private var cachedIcons: [CachedDeviceIconKey: AudioDeviceIcon] = [:]
     private let makeDirectoryListener: DirectoryListenerFactory
     // Independent collection: directory listener retries never remove volume listeners.
     var volumeObservationState = CoreAudioVolumeObservationState()
     let volumeIO: any CoreAudioVolumeIO
+    let volumeTransactionTimeout: Duration
+    let volumeTransactionInterval: Duration
 
     init(volumeIO: any CoreAudioVolumeIO = SystemCoreAudioVolumeIO(),
+         volumeTransactionTimeout: Duration = .seconds(2),
+         volumeTransactionInterval: Duration = .milliseconds(40),
          makeDirectoryListener: @escaping DirectoryListenerFactory = {
              THVolumeListenerToken(object: $0, address: $1, queue: $2, callback: $3)
          }) {
         self.volumeIO = volumeIO
+        self.volumeTransactionTimeout = volumeTransactionTimeout
+        self.volumeTransactionInterval = volumeTransactionInterval
         self.makeDirectoryListener = makeDirectoryListener
     }
 
@@ -189,46 +204,77 @@ actor CoreAudioService: AudioHardwareProviding {
         var devices: [AudioDevice] = []
         var warnings: [String] = []
         var identities: [AudioObjectID: String] = [:]
+        var uidByObject: [AudioObjectID: String] = [:]
         var rawIdentities: [CoreAudioObjectIdentity] = []
         var completeIdentityRead = true
         for object in objects {
             do {
                 let uid = try string(object, kAudioDevicePropertyDeviceUID)
                 guard !uid.isEmpty else { completeIdentityRead = false; continue }
+                uidByObject[object] = uid
                 rawIdentities.append(CoreAudioObjectIdentity(objectID: object, uid: uid))
             } catch { completeIdentityRead = false }
         }
         let uniqueObjects = CoreAudioIdentityInventory.confirmedObjects(rawIdentities, complete: completeIdentityRead)
+        let rawUIDs = rawIdentities.map(\.uid)
+        if objects != cachedIconDeviceIDs || lease?.id != cachedIconGeneration {
+            cachedIcons.removeAll(keepingCapacity: true)
+            cachedIconDeviceIDs = objects
+            cachedIconGeneration = lease?.id
+        }
 
         var completeOutputRead = true
         for object in objects {
             do {
-                guard try outputChannelCount(object) > 0 else { continue }
+                let channels = try outputChannelCount(object)
+                guard channels > 0 else { continue }
                 let alive: UInt32 = try scalar(object, kAudioDevicePropertyDeviceIsAlive)
                 let eligible: UInt32 = try scalar(object, kAudioDevicePropertyDeviceCanBeDefaultDevice, scope: kAudioObjectPropertyScopeOutput)
+                let hiddenRead: UInt32?
                 let hidden: UInt32
-                do { hidden = try scalar(object, kAudioDevicePropertyIsHidden) }
-                catch {
+                do {
+                    let value: UInt32 = try scalar(object, kAudioDevicePropertyIsHidden)
+                    hiddenRead = value
+                    hidden = value
+                } catch {
                     // Preserve the existing display fallback, but an unknown
                     // exclusion property cannot establish complete absence.
+                    hiddenRead = nil
                     hidden = 0
                     completeOutputRead = false
                 }
                 guard hidden == 0, eligible != 0, alive != 0 else { continue }
-                let uid = try string(object, kAudioDevicePropertyDeviceUID)
+                let uid: String
+                if let knownUID = uidByObject[object] {
+                    uid = knownUID
+                } else {
+                    uid = try string(object, kAudioDevicePropertyDeviceUID)
+                }
                 guard !uid.isEmpty else { completeOutputRead = false; continue }
                 let name = try string(object, kAudioObjectPropertyName)
                 let type: UInt32 = try scalar(object, kAudioDevicePropertyTransportType)
                 let id = "hal:\(uid)"
                 identities[object] = id
                 let kind = transport(type)
-                let target: AudioTargetIdentity? = uniqueObjects[uid] == object && kind != .airplay
+                let isUniqueObject = uniqueObjects[uid] == object
+                let target: AudioTargetIdentity? = isUniqueObject && kind != .airplay
                     ? .hal(uid: uid) : nil
+                let iconKey = CachedDeviceIconKey(objectID: object, uid: uid, transportType: type, serviceGeneration: lease?.id)
+                let icon: AudioDeviceIcon
+                if isUniqueObject, completeIdentityRead, hiddenRead != nil, let cached = cachedIcons[iconKey] {
+                    icon = cached
+                } else {
+                    let resolved = deviceIcon(object, uid: uid, name: name, transportType: type,
+                                              alive: alive == 1, canBeDefaultOutput: eligible == 1,
+                                              hidden: (hiddenRead ?? 1) != 0, outputChannelCount: channels,
+                                              uniqueObject: isUniqueObject, rawUIDs: rawUIDs)
+                    if isUniqueObject, completeIdentityRead, hiddenRead != nil, resolved.cacheable {
+                        cachedIcons[iconKey] = resolved.icon
+                    }
+                    icon = resolved.icon
+                }
                 devices.append(AudioDevice(id: id, name: name, transport: kind, backend: .coreAudio(uid: uid),
-                                           shortcutTarget: target,
-                                           icon: deviceIcon(object, uid: uid, name: name, transportType: type,
-                                                uniqueObject: uniqueObjects[uid] == object,
-                                                rawUIDs: rawIdentities.map(\.uid))))
+                                           shortcutTarget: target, icon: icon))
             } catch {
                 // Devices can disappear during enumeration. Keep valid rows, report incompleteness.
                 completeOutputRead = false
@@ -442,6 +488,7 @@ actor CoreAudioService: AudioHardwareProviding {
     func stopObserving() async {
         await shutdownSignal.drainSubmissions()
         _ = removeObservers()
+        invalidateIconCache()
     }
 
     @discardableResult private func removeObservers() -> Bool {
@@ -461,6 +508,13 @@ actor CoreAudioService: AudioHardwareProviding {
         for registration in observers { registration.delivery.close() }
         observers.removeAll()
         self.observerGeneration = nil
+        invalidateIconCache()
+    }
+
+    private func invalidateIconCache() {
+        cachedIcons.removeAll()
+        cachedIconDeviceIDs.removeAll()
+        cachedIconGeneration = nil
     }
 
     nonisolated func beginShutdown() { shutdownSignal.begin(); serviceEpoch?.close() }
@@ -543,43 +597,45 @@ actor CoreAudioService: AudioHardwareProviding {
     /// These optional reads never contribute to source health or capability.
     /// A driver without an icon/model still produces a normal usable row.
     private func deviceIcon(_ object: AudioObjectID, uid: String, name: String, transportType: UInt32,
-                            uniqueObject: Bool, rawUIDs: [String]) -> AudioDeviceIcon {
-        guard uniqueObject else { return .fallback }
+                            alive: Bool, canBeDefaultOutput: Bool, hidden: Bool, outputChannelCount: UInt32,
+                            uniqueObject: Bool, rawUIDs: [String]) -> (icon: AudioDeviceIcon, cacheable: Bool) {
+        guard uniqueObject else { return (.fallback, false) }
         let modelValue = optionalObjectProperty(object, kAudioDevicePropertyModelUID)
-        let firstModel = modelValue.flatMap { CFGetTypeID($0) == CFStringGetTypeID() ? ($0 as? String) : nil }
-        let modelReadback = optionalObjectProperty(object, kAudioDevicePropertyModelUID)
-            .flatMap { CFGetTypeID($0) == CFStringGetTypeID() ? ($0 as? String) : nil }
-        let model = firstModel == modelReadback ? firstModel : nil
+        let model = modelValue.flatMap { CFGetTypeID($0) == CFStringGetTypeID() ? ($0 as? String) : nil }
         let iconValue = optionalObjectProperty(object, kAudioDevicePropertyIcon)
         let imageURL = iconValue.flatMap { CFGetTypeID($0) == CFURLGetTypeID() ? ($0 as? URL) : nil }
             .flatMap { $0.isFileURL ? $0 : nil }
         let runtime = THPrivateAudioRuntime.system()
         let modelSymbol = model.flatMap { THAudioDeviceSymbolForModelIdentifier($0, runtime) }
-        let firstStreams = try? iconOutputStreams(object)
-        let secondStreams = try? iconOutputStreams(object)
-        let streams = firstStreams == secondStreams ? (firstStreams ?? []) : []
-        let candidate = BuiltInSpeakerSelection.Candidate(objectID: object,
-            device: AudioDevice(id: "hal:\(uid)", name: name, transport: .speaker, backend: .coreAudio(uid: uid)),
-            transportType: transportType,
-            alive: (try? scalar(object, kAudioDevicePropertyDeviceIsAlive)) == 1,
-            canBeDefaultOutput: (try? scalar(object, kAudioDevicePropertyDeviceCanBeDefaultDevice,
-                                           scope: kAudioObjectPropertyScopeOutput)) == 1,
-            hidden: (try? scalar(object, kAudioDevicePropertyIsHidden)) != 0,
-            outputChannelCount: (try? outputChannelCount(object)) ?? 0, streams: streams)
-        let builtIn = (try? BuiltInSpeakerSelection.resolve([candidate], deviceUIDs: rawUIDs)) != nil
+        if let modelSymbol, !modelSymbol.isEmpty {
+            guard (try? string(object, kAudioDevicePropertyDeviceUID)) == uid else { return (.fallback, false) }
+            return (CoreAudioDeviceIcon.resolve(modelIdentifier: model, modelSymbol: modelSymbol,
+                verifiedBuiltInSpeaker: false, hostModelIdentifier: nil, hostModelSymbol: nil,
+                terminalTypes: [], imageFileURL: imageURL, confirmedTransportType: nil), true)
+        }
+        let readStreams = try? iconOutputStreams(object)
+        let streams = readStreams ?? []
+        let builtIn: Bool
+        if transportType == kAudioDeviceTransportTypeBuiltIn {
+            let candidate = BuiltInSpeakerSelection.Candidate(objectID: object,
+                device: AudioDevice(id: "hal:\(uid)", name: name, transport: .speaker, backend: .coreAudio(uid: uid)),
+                transportType: transportType, alive: alive, canBeDefaultOutput: canBeDefaultOutput,
+                hidden: hidden, outputChannelCount: outputChannelCount, streams: streams)
+            builtIn = (try? BuiltInSpeakerSelection.resolve([candidate], deviceUIDs: rawUIDs)) != nil
+        } else {
+            builtIn = false
+        }
         let hostModel = builtIn ? CoreAudioDeviceIcon.currentHostModelIdentifier() : nil
         let hostSymbol = hostModel.flatMap { THAudioDeviceSymbolForModelIdentifier($0, runtime) }
         // Optional presentation evidence only: failed/changing metadata withholds
         // the generic connection glyph without affecting the usable HAL row.
         // Do not turn unreadable or conflicting terminals into "unspecified".
-        let transportReadback: UInt32? = try? scalar(object, kAudioDevicePropertyTransportType)
-        let iconTransport = transportReadback == transportType && firstStreams != nil && firstStreams == secondStreams
-            ? transportType : nil
-        guard (try? string(object, kAudioDevicePropertyDeviceUID)) == uid else { return .fallback }
-        return CoreAudioDeviceIcon.resolve(modelIdentifier: model, modelSymbol: modelSymbol,
+        let iconTransport = readStreams != nil ? transportType : nil
+        guard (try? string(object, kAudioDevicePropertyDeviceUID)) == uid else { return (.fallback, false) }
+        return (CoreAudioDeviceIcon.resolve(modelIdentifier: model, modelSymbol: modelSymbol,
             verifiedBuiltInSpeaker: builtIn, hostModelIdentifier: hostModel, hostModelSymbol: hostSymbol,
             terminalTypes: streams.map(\.terminalType), imageFileURL: imageURL,
-            confirmedTransportType: iconTransport)
+            confirmedTransportType: iconTransport), readStreams != nil)
     }
 
     private func iconOutputStreams(_ object: AudioObjectID) throws -> [BuiltInSpeakerSelection.Stream] {

@@ -128,6 +128,13 @@ enum AudioVolumeTransaction {
             }
             return AudioVolumeWriteResult(snapshot: actual.snapshot, issue: confirmed ? nil : .unconfirmed)
         }
+        // When the target scalar is already confirmed and the device is not
+        // audibly muted, no unmute mutation follows, so a second pre-unmute
+        // readback is unnecessary.
+        if confirmed && !actual.snapshot.mute.isAudiblyMuted {
+            return AudioVolumeWriteResult(snapshot: actual.snapshot,
+                issue: actual.snapshot.mute == .unknown ? .muteUnknown : nil)
+        }
         let expectation: AudioVolumeUnmuteExpectation
         if confirmed {
             expectation = .confirmedVolume(write)

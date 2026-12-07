@@ -26,7 +26,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private enum TerminationState { case running, preparing, ready }
     private var terminationState = TerminationState.running
     private var diagnosticObservation: Task<Void, Never>?
-    private var selectedRouteVerification: Task<Void, Never>?
+    #if DEBUG
+    private var liveVerificationTask: Task<Void, Never>?
+    #endif
     private var terminationSignal: DispatchSourceSignal?
 
     override convenience init() {
@@ -142,10 +144,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.statusBarController?.showPopoverForTesting()
             }
         }
-        if let index = arguments.firstIndex(of: "--verify-selected-round-trip"), arguments.count > index + 1 {
-            let configuration = URL(fileURLWithPath: arguments[index + 1])
-            selectedRouteVerification = Task {
-                await SelectedRouteRoundTripVerifier.run(store: store, configurationURL: configuration)
+        let receiverFilter: String? = if let idx = arguments.firstIndex(of: "--receiver-filter"),
+                                         arguments.count > idx + 1 {
+            arguments[idx + 1]
+        } else { nil }
+        if let index = arguments.firstIndex(of: "--verify-discovery-lifecycle"), arguments.count > index + 1 {
+            let destination = URL(fileURLWithPath: arguments[index + 1])
+            liveVerificationTask = Task {
+                await LiveAcceptanceVerifier.runDiscoveryLifecycle(store: store, outputURL: destination,
+                                                                   receiverFilter: receiverFilter)
+                Self.scheduleTermination()
+            }
+        } else if let index = arguments.firstIndex(of: "--verify-live-round-trip"), arguments.count > index + 1 {
+            let destination = URL(fileURLWithPath: arguments[index + 1])
+            liveVerificationTask = Task {
+                await LiveAcceptanceVerifier.runAutoRoundTrip(store: store, outputURL: destination,
+                                                              receiverFilter: receiverFilter)
+                Self.scheduleTermination()
             }
         }
         #endif
@@ -176,7 +191,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     replyToTermination(sender, false)
                     return
                 }
-                selectedRouteVerification?.cancel()
+                #if DEBUG
+                liveVerificationTask?.cancel()
+                #endif
                 try await store.confirmQuit()
             } catch {
                 await recordTerminationFailure(error)
