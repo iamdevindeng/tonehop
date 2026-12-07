@@ -123,10 +123,6 @@ fi
 if [[ -n "${TONEHOP_LIVE_DIAGNOSTICS:-}" ]]; then
   APP_ARGUMENTS+=(--live-diagnostics "$TONEHOP_LIVE_DIAGNOSTICS")
 fi
-# Explicit Debug integration verification only. No default launch selects audio.
-if [[ -n "${TONEHOP_SELECTED_ROUTE_VERIFICATION:-}" ]]; then
-  APP_ARGUMENTS+=(--verify-selected-round-trip "$TONEHOP_SELECTED_ROUTE_VERIFICATION")
-fi
 if [[ "${#APP_ARGUMENTS[@]}" -gt 0 ]]; then
   /usr/bin/open -n "$APP_BUNDLE" --args "${APP_ARGUMENTS[@]}"
 else

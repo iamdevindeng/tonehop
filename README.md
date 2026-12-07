@@ -30,8 +30,7 @@ Download the app from [Releases](https://github.com/iamdevindeng/tonehop/release
 
 - **macOS · Apple silicon:** [ToneHop-0.1.2-arm64.dmg](https://github.com/iamdevindeng/tonehop/releases/download/v0.1.2/ToneHop-0.1.2-arm64.dmg)
 
-ToneHop requires an **Apple silicon Mac** with **macOS 27.0 or later**. You do not need Xcode.
-We tested this release on macOS 27.0.1. Other macOS versions and hardware remain unverified.
+ToneHop requires an **Apple silicon Mac** with **macOS 27.0 or later** (tested on 27.0.1). You do not need Xcode.
 
 ### Install or update
 
@@ -93,9 +92,7 @@ cd tonehop
 ./script/build_and_run.sh --verify
 ```
 
-The `--verify` option checks only the launched process path.
-
-To use Xcode, open `ToneHop/ToneHop.xcodeproj`. Select the `ToneHop` scheme.
+To use Xcode, open `ToneHop/ToneHop.xcodeproj` and select the `ToneHop` scheme.
 
 - **App built by the script:** `build/DerivedData.noindex/Build/Products/Debug/ToneHop.app`
 - **Logs and test results:** `build/` (ignored by Git)
@@ -114,10 +111,15 @@ Run the command you need from the repository root:
 
 # Run hosted XCTest with fake audio providers
 ./script/test.sh
+
+# Skip slow animation/stress suites for quick feedback
+./script/test.sh --fast
+
+# Run a single test suite
+./script/test.sh --suite AudioStoreInteractionTests
 ```
 
-The `--verify` option checks the process path. It does not check the interface or audio behavior.
-Tests use fake audio providers. The test host does not start real audio services or switch the system's audio output.
+`--verify` checks the launched process path only. Tests use fake audio providers and do not switch your system output.
 
 </details>
 
@@ -222,18 +224,11 @@ Switching changes the default media output. It does not change the system sound-
 
 The app is available in English and Simplified Chinese. Device names keep their original text.
 
-### Permissions and verification
+### Permissions and known limits
 
-The current app does not require Accessibility automation or microphone access. It includes a Local Network permission description for device discovery. We have not verified first-time permission prompts or behavior after permission denial on a fresh account.
+ToneHop does not require Accessibility automation or microphone access. It includes a Local Network usage description for device discovery.
 
-We have not verified the following:
-
-- Broader device coverage.
-- Sleep and network changes.
-- Long sessions.
-- Full accessibility coverage.
-
-Automated tests do not replace these hardware checks.
+Not yet broadly tested: third-party AirPlay/Bluetooth devices, sleep/network transitions, long sessions, first-time permission prompts, and full VoiceOver coverage.
 
 ## Community
 

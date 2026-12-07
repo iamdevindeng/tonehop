@@ -30,8 +30,7 @@
 
 - **macOS · Apple 芯片：** [ToneHop-0.1.2-arm64.dmg](https://github.com/iamdevindeng/tonehop/releases/download/v0.1.2/ToneHop-0.1.2-arm64.dmg)
 
-需要搭载 **Apple 芯片的 Mac**，以及 **macOS 27.0 或更高版本**。无需安装 Xcode。
-此版本已在 macOS 27.0.1 上测试。其他 macOS 版本和硬件尚未验证。
+需要搭载 **Apple 芯片的 Mac**，以及 **macOS 27.0 或更高版本**（已在 27.0.1 上测试）。无需安装 Xcode。
 
 ### 安装或更新
 
@@ -92,8 +91,6 @@ cd tonehop
 ./script/build_and_run.sh --verify
 ```
 
-`--verify` 仅检查已启动进程的路径。
-
 也可以在 Xcode 中打开 `ToneHop/ToneHop.xcodeproj`，选择 `ToneHop` scheme。
 
 - **脚本构建的应用：** `build/DerivedData.noindex/Build/Products/Debug/ToneHop.app`
@@ -111,12 +108,17 @@ cd tonehop
 # 构建并启动或重启当前源码目录中的应用
 ./script/build_and_run.sh
 
-# 使用模拟音频服务，在宿主中运行 XCTest
+# 使用模拟音频服务运行全部宿主 XCTest
 ./script/test.sh
+
+# 跳过耗时的动画/压力套件以便快速验证
+./script/test.sh --fast
+
+# 仅运行单个测试套件
+./script/test.sh --suite AudioStoreInteractionTests
 ```
 
-`--verify` 检查进程路径，不验证界面或音频行为。
-测试使用模拟音频服务。测试宿主不会启动真实音频服务，也不会切换系统音频输出。
+`--verify` 仅检查已启动进程的路径。测试使用模拟音频服务，不会切换系统音频输出。
 
 </details>
 
@@ -221,18 +223,11 @@ ToneHop 只会移除能确认由自身创建的流。它不会移除系统或其
 
 界面支持英语和简体中文，设备名称保留原始文字。
 
-### 权限与验证
+### 权限与已知限制
 
-当前应用不需要辅助功能自动化权限或麦克风权限。应用包含用于设备发现的本地网络权限用途说明。我们尚未在全新账户上验证首次权限提示和拒绝权限后的行为。
+应用不需要辅助功能自动化权限或麦克风权限，仅包含用于设备发现的本地网络权限用途说明。
 
-以下项目尚未验证：
-
-- 更多设备的兼容性。
-- 睡眠与网络变化。
-- 长时间运行。
-- 完整的辅助功能覆盖。
-
-自动化测试不能替代这些实机检查。
+以下场景尚待更广泛实测：更多第三方 AirPlay/蓝牙设备、睡眠与网络切换、长时间运行、全新账户首次权限弹窗，以及完整 VoiceOver 覆盖。
 
 ## 社区
 
